@@ -1,0 +1,2 @@
+input document 1 read optional
+display terminal 1 write required
