@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+mod panic;
+
 // Standalone launch harness for agate until the mica shell can invoke it.
 use libquartz::Launch;
 
@@ -20,11 +22,4 @@ pub extern "C" fn start(env: &Launch) -> ! {
         output: output.handle,
     };
     (env.exit)(u8::from(run(&io).is_err()))
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
-    }
 }

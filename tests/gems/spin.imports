@@ -1,1 +1,2 @@
 out stream 1 write optional
+screen display 1 duplex optional

@@ -1,5 +1,7 @@
 #![no_std]
 #![no_main]
+
+mod panic;
 use libquartz::Launch;
 
 #[unsafe(no_mangle)]
@@ -48,10 +50,4 @@ pub extern "C" fn start(env: &Launch) -> ! {
     assert_eq!(env.seal(send), libquartz::DENIED);
     env.write(handle(b"display"), &tag);
     (env.exit)(0)
-}
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
-    }
 }

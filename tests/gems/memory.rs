@@ -1,5 +1,7 @@
 #![no_std]
 #![no_main]
+
+mod panic;
 extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -58,11 +60,4 @@ pub extern "C" fn start(env: &Launch) -> ! {
         }
     }
     (env.exit)(6)
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
-    }
 }

@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
-use libquartz::{DENIED, FULL, GONE, Launch};
+
+mod panic;
+use libquartz::{DENIED, GONE, Launch};
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".entry")]
@@ -26,11 +28,7 @@ pub extern "C" fn start(env: &Launch) -> ! {
         (env.exit)(42)
     }
     let first = env.spawn(program, "mode 6\nout 2");
-    if first <= 0
-        || env.spawn(program, grants) != FULL
-        || env.wait(first as u32) != 7
-        || env.wait(first as u32) != GONE
-    {
+    if first <= 0 || env.wait(first as u32) != 7 || env.wait(first as u32) != GONE {
         (env.exit)(43)
     }
     let second = env.spawn(program, "mode 7\nout 2");
@@ -49,11 +47,4 @@ pub extern "C" fn start(env: &Launch) -> ! {
         unsafe { core::arch::asm!("ud2", options(noreturn)) }
     }
     (env.exit)(0)
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
-    }
 }

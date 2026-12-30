@@ -20,6 +20,7 @@ pub(super) struct Directory<'a> {
     root: &'a str,
     cursor: &'a [u8],
     pub editable: bool,
+    mounted: bool,
 }
 
 use super::layout::{find, record, split, valid};
@@ -36,6 +37,7 @@ impl<'a> Directory<'a> {
             root,
             cursor: tree,
             editable,
+            mounted: false,
         })
     }
 
@@ -61,13 +63,55 @@ impl<'a> Directory<'a> {
         core::str::from_utf8(&buf[..len]).map_err(|_| INVALID)
     }
 
+    pub fn mounted(io: &'a Io<'a>, path: &str) -> Option<Self> {
+        let tree = io.assets?.headers;
+        let root = if path == "/" {
+            ""
+        } else {
+            let mut rest = tree;
+            loop {
+                let e = super::layout::header(rest)?;
+                if e.folder && e.path == path {
+                    break e.path;
+                }
+                rest = &rest[e.header.len()..];
+            }
+        };
+        Some(Self {
+            tree,
+            cursor: tree,
+            root,
+            io: Some(io),
+            editable: false,
+            mounted: true,
+        })
+    }
+
+    pub fn listing(mut self) -> Self {
+        self.cursor = self.tree;
+        self.editable = false;
+        self
+    }
+
     pub fn child(&self, path: &str) -> Option<Self> {
+        if self.mounted {
+            return Self::mounted(self.io?, path);
+        }
         Self::bind((self.tree, self.io), path, false)
     }
     pub fn open(&self, path: &str) -> Option<Provider<'a>> {
+        if self.mounted {
+            let range = super::scan::locate(self.tree, "", path, false, 0)?;
+            return Some(Provider::Asset(
+                self.io?.assets?,
+                range.start,
+                0,
+                range.len(),
+            ));
+        }
         let file = find(self.tree, path, self.io.is_some()).filter(|e| !e.folder)?;
         Some(match self.io {
-            None => Provider::Document(file.data, false),
+            None => Provider::Document(file.data, 0, false),
             Some(io) => Provider::File(super::cache::Reader {
                 io,
                 ids: file.data,
@@ -79,7 +123,11 @@ impl<'a> Directory<'a> {
 
     pub fn read(&mut self, out: &mut [u8]) -> i32 {
         let mut rest = self.cursor;
-        while let Some(entry) = record(&mut rest, self.io.is_some()) {
+        while let Some(entry) = if self.mounted {
+            super::layout::header(rest).inspect(|e| rest = &rest[e.header.len()..])
+        } else {
+            record(&mut rest, self.io.is_some())
+        } {
             let (parent, name) = split(entry.path);
             if parent != self.root {
                 continue;
@@ -140,7 +188,12 @@ impl<'a> Directory<'a> {
                 }
             }
         }
-        rest = self.tree;
+        if draft.contents().is_some() {
+            draft.replace_next(path)?;
+            rest = &[];
+        } else {
+            rest = self.tree;
+        }
         while let Some(entry) = record(&mut rest, self.io.is_some()) {
             if suffix(entry.path, path).is_none() {
                 draft.append(entry.header);
@@ -164,7 +217,12 @@ impl<'a> Directory<'a> {
             if action == MKDIR {
                 draft.append(&[1, path.len() as u8, 0, 0]);
             } else {
-                draft.append(&[2, path.len() as u8, 0, 0, 0, 0]);
+                let kind = if self.io.is_some_and(|io| io.large) {
+                    3
+                } else {
+                    2
+                };
+                draft.append(&[kind, path.len() as u8, 0, 0, 0, 0]);
             }
             draft.append(path.as_bytes());
             if draft.overflowed() {
@@ -174,7 +232,8 @@ impl<'a> Directory<'a> {
         if action == CREATE {
             draft.begin_file(
                 path.len(),
-                self.io.map(|io| Writer::new(io, self.tree, path)),
+                self.io
+                    .map(|io| Writer::new(io, self.tree, path, draft.staged())),
             );
         } else if draft.seal() != 0 {
             return Err(FULL);

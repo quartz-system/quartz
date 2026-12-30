@@ -21,10 +21,11 @@ pub extern "C" fn start(env: &Launch) -> ! {
         }
         let entry = &mut buf[..n as usize];
         if let Ok(text) = core::str::from_utf8(entry)
-            && text.strip_suffix('/').is_some_and(name::candidate)
+            && name::candidate(text.trim_end_matches('/'))
         {
-            entry[n as usize - 1] = b'\n';
-            if env.write(display.handle, entry) != n {
+            let len = text.trim_end_matches('/').len();
+            buf[len] = b'\n';
+            if env.write(display.handle, &buf[..=len]) != (len + 1) as i32 {
                 (env.exit)(9)
             }
         }

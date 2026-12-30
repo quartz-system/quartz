@@ -1,12 +1,22 @@
 # quartz
 
+[Engineering constitution](CONSTITUTION.md) · [Contributing](CONTRIBUTING.md)
+
 quartz is an operating system architecture. The quartz framework is an implementation of its application contract on another operating system.
+
+Read the [architecture freeze and line budget](docs/architecture.md). Run `cargo run --offline -- budget` to see separate counts for Quartz and the framework when present.
+
+[Build a gem from a Mica recipe](docs/reference/recipes.md) with the isolated Rust or Cargo builder. Fetch pinned remote sources once and rebuild offline.
 
 This checkout boots an experimental x86-64 system in QEMU. The same x86-64 gem binaries run on native quartz and Linux.
 
 See [complete gem bundles and repositories](docs/reference/gems.md) to verify a signed app, attach a separately trusted repository, sync releases and detach offline. Use `run-verified` to check identity at launch. Ordinary `run` allows local edits. [Rebuild an export](docs/reference/gems.md#rebuild-an-export) to check its executable byte for byte against the signed release.
 
-[Why a self-contained gem can use dynamic linking](docs/reference/gems.md#can-a-self-contained-gem-use-dynamic-linking) explains private libraries, game mods and the current loader boundary.
+[Build a C gem and swap its private library](docs/reference/gems.md#try-a-private-library) without rebuilding the app. The experimental x86-64 linker resolves function and data symbols inside the gem. The demo requires a C compiler and GNU binutils. The [C math runtime](docs/reference/gems.md#numbers-in-a-c-gem) uses Rust libm. On a fresh build machine, cache that dependency once with `cargo fetch --locked --manifest-path userspace/c/Cargo.toml` before running the offline tests.
+
+[Try the graphics, input and sound demo](docs/reference/launch.md#graphics-input-and-sound) on native quartz and Linux with the same C gem. The native test uses QEMU standard VGA, PS/2 and VirtIO sound. [Run continuously](docs/reference/launch.md#interactive-sessions) with a configurable surface and pointer capture.
+
+[Run C11 and pthread workers](docs/reference/gems.md#threads-share-a-scope) in a shared application scope. The preview schedules these threads cooperatively on both hosts. The builder [links the runtime functions used by the gem](docs/reference/gems.md#what-gets-linked-into-a-c-gem).
 
 [Install from source](docs/reference/gems.md#install-from-source) to build an app in isolation and check the binary before installation.
 
@@ -33,6 +43,22 @@ The first gem joins two documents. The second can only read the combined result.
 
 For a file that survives a Linux runner restart, see [publishing a document](docs/reference/launch.md#saving-a-document). For a persistent native document, use a chert disk.
 
+## Run an executable from chert
+
+Use a fresh image. The demo builds a [Rust application](tests/gems/growing.rs) that grows its heap, keeps a live box across an allocation failure and reuses a 1.5 MiB buffer. Both session commands below should print `B` using the same executable on disk.
+
+```sh
+cargo run --offline -- demo
+cargo run --offline -- fs init heap.img
+cargo run --offline -- fs write heap.img example target/proof/growing.gem
+printf 'QSESSION 1\ndirectory disk\nexec example\n@1 1\n' > heap.session
+printf 'out console\n' > heap.plan
+cargo run --offline -- fs session heap.img heap.session heap.plan
+cargo run --offline -- fs --linux session heap.img heap.session heap.plan
+```
+
+The [launch guide](docs/reference/launch.md#launching-a-gem-from-a-volume) explains how to give a parent a second executable and [share memory](docs/reference/launch.md#sharing-memory) with a child. Only run trusted binaries in this preview.
+
 ## Try a scoped directory
 
 Use a new image and a new output filename. Each command after `init` boots native quartz in QEMU.
@@ -46,7 +72,7 @@ cargo run --offline -- fs read projects.img Projects/intro.md copy.md
 cargo run --offline -- fs rm projects.img Projects/intro.md
 ```
 
-The scoped guest sees `intro.md` directly. It cannot reach siblings of `Projects`. New tree images hold **up to 128 KiB of file data** plus 8 KiB of directory metadata. Each file uses whole 512-byte blocks. To read the same image on Linux with the framework checkout present, run this before the removal step.
+The scoped guest sees `intro.md` directly. It cannot reach siblings of `Projects`. Default images hold up to 1.75 MiB in 512-byte blocks. Use `fs init-large` for [large writable volumes](docs/reference/launch.md#large-writable-volumes) with 896 MiB of live capacity. Small disks have an 8 KiB index. New large disks start at 128 KiB per index and verify data on demand. See [profiles](docs/reference/profiles.md#try-a-profile) for backup and restore. To read the same image on Linux with the framework checkout present, run this before the removal step.
 
 ```text
 cargo run --offline -- fs --linux --scope Projects ls projects.img
@@ -72,7 +98,19 @@ The write and read commands boot separate VMs. Compare `recovered.md` with this 
 cargo run --offline
 ```
 
-`cargo test --offline` runs the same checks. The suite compares output bytes and exit codes, including refused launches. The “Tested” line tells you which hosts ran. Outputs live in `target/proof/`. The line counter covers recognized source extensions in local canonical projects. It excludes standalone mirrors and reports the Depth separately.
+`cargo test --locked --offline` also runs the unit tests. The launch suite compares output bytes and exit codes, including refused launches. The “Tested” line tells you which hosts ran.
+
+Run these checks one at a time from the quartzOS checkout. The VM checks share `target/proof/`. Cross-host checks need the sibling `quartz-framework` checkout.
+
+| To check | Run |
+| --- | --- |
+| Recipe parsing, locks and patches without booting a VM | `cargo test --locked --offline --bin proof recipe::` |
+| Large archives, profiles and portable gems | `cargo run --locked --offline -- archive` |
+| Signed repositories and source rebuilds | `cargo run --locked --offline -- repository` |
+| Recipe builds, exported source verification and matching Linux and native output | `../recipes/check` |
+| Nonblank lines against each repository’s own target | `cargo run --locked --offline -- budget` |
+
+For a new builder, add a small input to the recipe checks and reuse the existing build, verify and launch steps. Keep standalone Rust inputs self-contained. VM-only Rust fixtures in `tests/gems/` can share `mod panic;`.
 
 ## Read your own document
 

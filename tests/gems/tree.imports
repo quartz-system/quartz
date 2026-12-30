@@ -1,0 +1,7 @@
+branch program 1 execute optional
+spin program 1 execute required
+relay program 1 execute optional
+send stream 1 write required
+input stream 1 read optional
+output stream 1 write optional
+receive stream 1 read optional

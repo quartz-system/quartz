@@ -2,12 +2,20 @@
 mod budget;
 mod bundles;
 mod checks;
+mod dynamic;
 mod folders;
+mod recipe;
 mod storage;
 mod tls;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+#[track_caller]
+fn fixture(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    fs::write(path, bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+}
 
 fn run(cmd: &mut Command) {
     assert!(cmd.status().unwrap().success(), "{cmd:?}");
@@ -31,6 +39,15 @@ fn library(native: bool, name: &str, path: &str, extra: &[&str]) {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "recipe"
+    {
+        if let Err(error) = recipe::run(rest) {
+            eprintln!("recipe: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let [cmd, op, rest @ ..] = args.as_slice()
         && cmd == "fs"
         && matches!(
@@ -49,16 +66,25 @@ fn main() {
         }
         return;
     }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if args == ["budget"] {
+        return budget::report(root);
+    }
     let caller = std::env::current_dir().unwrap();
     let file = match args.as_slice() {
         [name, path] if name == "count" => Some(std::fs::canonicalize(path).expect("open input")),
-        [name, ..] if name == "storage" || name == "fs" => None,
-        [name] if name == "demo" || name == "network" => None,
+        [name, ..] if name == "storage" || name == "fs" || name == "c" => None,
+        [name]
+            if name == "demo" || name == "network" || name == "archive" || name == "repository" =>
+        {
+            None
+        }
         [] => None,
-        _ => panic!("usage: cargo run --offline [-- demo | network | count FILE | storage | fs]"),
+        _ => panic!(
+            "usage: cargo run --offline [-- budget | recipe | archive | repository | demo | network | count FILE | storage | fs]"
+        ),
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    budget::check(root);
+    budget::report(root);
     std::env::set_current_dir(root).unwrap();
     fs::create_dir_all("target/proof/native").unwrap();
     fs::create_dir_all("target/proof/host").unwrap();
@@ -113,6 +139,16 @@ fn main() {
         "../../userspace/agate/lib.rs",
         &["--extern", "libquartz=native/liblibquartz.rlib"],
     );
+    if let [cmd, dir, source @ ..] = args.as_slice()
+        && cmd == "c"
+    {
+        let dir = caller.join(dir);
+        assert!(dir.extension().is_some_and(|ext| ext == "gem") && !source.is_empty());
+        fs::create_dir(&dir).expect("choose a new gem directory");
+        let sources: Vec<_> = source.iter().map(|p| caller.join(p)).collect();
+        dynamic::build(&dir, &sources);
+        return;
+    }
     build_gem("cat");
     build_gem("wc");
     if let Some(path) = file {
@@ -123,13 +159,29 @@ fn main() {
     }
     if args.is_empty() || args.first().is_some_and(|a| a == "demo") {
         build_gem("memory");
+        build_gem("pages");
         build_gem("parent");
+        build_gem("tree");
+        build_gem("arena");
+        build_gem("growing");
+        build_gem("spin");
         checks::memory(linux);
+        dynamic::verify(linux);
     }
     build_gem("folder");
     build_gem("list");
     build_gem("select");
+    if args == ["archive"] {
+        assert!(linux, "archive proof needs quartz-framework");
+        fixture("document.txt", "hello quartz");
+        folders::packed_demo();
+        return bundles::verify();
+    }
     build_gem("tide");
+    if args == ["repository"] {
+        assert!(linux, "repository proof needs quartz-framework");
+        return folders::verify_repositories();
+    }
     if args.is_empty() || args.iter().any(|a| a == "--alongside" || a == "network") {
         build_gem("tide-mixed");
     }
@@ -138,13 +190,21 @@ fn main() {
             linux || !args.get(1).is_some_and(|flag| flag == "--linux"),
             "quartz-framework checkout required"
         );
-        return folders::run(&caller, &args[1..]);
+        if let Err(error) = folders::run(&caller, &args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1)
+        }
+        return;
     }
     if args.first().is_some_and(|name| name == "storage") {
         return storage::run(&caller, &args[1..]);
     }
     if args.first().is_some_and(|name| name == "demo") {
-        return demo(linux);
+        demo(linux);
+        if linux {
+            folders::packed_demo();
+        }
+        return;
     }
     build_gem("tide-stream");
     build_gem("net-client");
@@ -158,9 +218,7 @@ fn main() {
     }
     build_gem("fault");
     build_gem("clock");
-    build_gem("spin");
     build_gem("isolation");
-    build_gem("pages");
     checks::verify(linux);
     if linux {
         bundles::verify();
@@ -236,9 +294,9 @@ fn count_parts(file: &str) -> [&str; 6] {
 }
 
 fn demo(linux: bool) {
-    fs::write("first.txt", "Hello from ").unwrap();
-    fs::write("second.txt", "two quartz gems.").unwrap();
-    fs::write("sibling.txt", "private").unwrap();
+    fixture("first.txt", "Hello from ");
+    fixture("second.txt", "two quartz gems.");
+    fixture("sibling.txt", "private");
     let parts = [
         "../../compositions/demo.session",
         "join.gem",
@@ -261,10 +319,10 @@ fn demo(linux: bool) {
         "../../compositions/consumer.plan",
     ];
     let message = "Two live guests sharing a bounded stream.\n";
-    fs::write("live.txt", message).unwrap();
+    fixture("live.txt", message);
     show(linux, &live, message);
-    fs::write("old.txt", "Before save\n").unwrap();
-    fs::write("new.txt", "After save\n").unwrap();
+    fixture("old.txt", "Before save\n");
+    fixture("new.txt", "After save\n");
     show(
         linux,
         &[
@@ -341,7 +399,7 @@ fn build_gem(name: &str) {
     )
     .unwrap();
     println!("{name}.gem ({} bytes)", gem.len());
-    fs::write(format!("{name}.gem"), gem).unwrap();
+    fixture(format!("{name}.gem"), gem);
 }
 
 fn vm(modules: &str) -> Command {

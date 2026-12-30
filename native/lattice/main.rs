@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use composition::{Image, Job, Outcome, Scope, WIDTH};
+use composition::{Image, Job, Outcome, SLOTS, Scope};
 use core::arch::global_asm;
 use space::{CODE, STACK, STUBS};
 mod network;
@@ -27,6 +27,17 @@ unsafe extern "C" {
     static stubs_end: u8;
 }
 
+// The PS/2 device supplies raw deltas. A released pointer stops at the
+// surface edges. Captured motion remains relative even at an edge.
+#[derive(Default)]
+struct Controls {
+    device: depth::media::Input,
+    position: Option<[i16; 2]>,
+    captured: bool,
+}
+static mut BRIDGE: Option<composition::gpu::Queue> = None;
+static mut DISPLAY: Option<depth::gpu::Display> = None;
+static mut INPUT: Option<Controls> = None;
 static mut CONSOLE: Option<depth::console::Console> = None;
 fn output(bytes: &[u8]) -> i32 {
     // Only the single-core dispatcher writes to the console.
@@ -75,7 +86,14 @@ extern "C" fn dispatch(
     if service == libquartz::SEAL as usize {
         return i64::from(job.scope.seal(handle));
     }
-    if !space::permits(service, address, len, &job.image, job.scope.has_ethernet()) {
+    if !space::permits(
+        service,
+        address,
+        len,
+        &job.image,
+        job.scope.has_ethernet(),
+        context.heap,
+    ) {
         return -1;
     }
     let scope = &mut job.scope;
@@ -91,6 +109,39 @@ extern "C" fn dispatch(
     unsafe {
         if service == 0 {
             let target = core::slice::from_raw_parts_mut(address as *mut u8, len);
+            if scope.graphics(handle) {
+                let result = (&mut *(&raw mut DISPLAY))
+                    .as_mut()
+                    .and_then(|d| d.read_pixels(target))
+                    .or_else(|| {
+                        (&mut *(&raw mut BRIDGE))
+                            .as_mut()
+                            .and_then(|q| q.read_pixels(target))
+                    });
+                if let Some(n) = result {
+                    return n as i64;
+                }
+            }
+            if scope.input(handle) {
+                let input = (*(&raw mut INPUT)).get_or_insert_default();
+                let n = input.device.poll(target);
+                if n == 8 && scope.capture(handle) {
+                    if target[..3] == [1, 1, 1] {
+                        input.captured = false
+                    }
+                    if target[0] == 2 && !input.captured {
+                        let size = scope.mode().map(|v| v as i16);
+                        let pos = input.position.get_or_insert(size.map(|v| v / 2));
+                        for (i, bytes) in target[4..8].chunks_exact_mut(2).enumerate() {
+                            let delta = i16::from_le_bytes([bytes[0], bytes[1]]);
+                            let next = (pos[i] + delta).clamp(0, size[i] - 1);
+                            bytes.copy_from_slice(&(next - pos[i]).to_le_bytes());
+                            pos[i] = next;
+                        }
+                    }
+                }
+                return n as i64;
+            }
             if scope.serial(handle) {
                 return match depth::serial_read(target) {
                     0 if len != 0 && scope.nonblocking(handle) => libquartz::WOULD_BLOCK as i64,
@@ -98,11 +149,31 @@ extern "C" fn dispatch(
                     n => n as i64,
                 };
             }
-            i64::from(scope.read(handle, target, || MILLIS.load(Relaxed)))
+            let n = scope.read(
+                handle,
+                target,
+                || MILLIS.load(Relaxed),
+                || Some(context.cpu_ms),
+            );
+            // One bounded loading allowance per frame. More reads cannot renew it.
+            const BULK: usize = 256 * 1024;
+            if scope.interactive() && n > 0 && context.frame_bytes < BULK {
+                context.frame_bytes += n as usize;
+                if context.frame_bytes >= BULK {
+                    context.remaining += 800;
+                }
+            }
+            i64::from(n)
         } else {
             let bytes = core::slice::from_raw_parts(address as *const u8, len);
             if service == libquartz::RESOLVE as usize {
-                if matches!(bytes.first(), Some(&libquartz::SPAWN | &libquartz::WAIT)) {
+                if bytes == [libquartz::GROW] {
+                    return space::grow(context.root, &mut context.heap, handle) as i64;
+                }
+                if matches!(
+                    bytes.first(),
+                    Some(&libquartz::SPAWN | &libquartz::WAIT | &libquartz::TERMINATE)
+                ) {
                     if bytes.len() > 256 {
                         return libquartz::INVALID as i64;
                     }
@@ -113,18 +184,58 @@ extern "C" fn dispatch(
                 }
                 return i64::from(scope.resolve(handle, bytes));
             }
+            if scope.capture(handle) {
+                if !matches!(bytes, [0] | [1]) {
+                    return -1;
+                }
+                (*(&raw mut INPUT)).get_or_insert_default().captured = bytes[0] != 0;
+                return 1;
+            }
+            let mode = scope.mode();
+            let bridge = &mut *(&raw mut BRIDGE);
+            let display = &mut *(&raw mut DISPLAY);
+            let accelerated = display.as_ref().is_some_and(|d| d.accelerated());
+            if let Some(n) = scope.playback(
+                accelerated || bridge.is_some(),
+                handle,
+                bytes,
+                |pos, b, renew| {
+                    let ok = if pos == usize::MAX && accelerated {
+                        display.as_mut().is_some_and(|d| d.draw(mode, b))
+                    } else if pos == usize::MAX {
+                        bridge.as_mut().is_some_and(|q| {
+                            q.push(mode, b, |pixels| depth::media::video(mode, 0, pixels))
+                        })
+                    } else if let Some(display) = display {
+                        display.write(mode, pos, b)
+                    } else {
+                        depth::media::video(mode, pos, b)
+                    };
+                    if ok && renew {
+                        // Scale the next frame budget only after a complete presentation.
+                        let pixels = mode[0] as usize * mode[1] as usize;
+                        context.remaining = Context::EMPTY.remaining * pixels / (320 * 200);
+                        context.frame_bytes = 0;
+                    }
+                    ok
+                },
+                |b| depth::sound::play(b),
+            ) {
+                return n as i64;
+            }
             i64::from(scope.write(handle, bytes, output))
         }
     }
 }
 
-// Bootloader-provided modules are trusted inputs and must precede user memory.
-unsafe fn module(list: *const u32, index: usize) -> &'static [u8] {
+// Use the supervisor RAM mapping even where user virtual addresses overlap.
+unsafe fn module(list: *const u32, index: usize, top: usize) -> &'static [u8] {
     unsafe {
         let start = *list.add(index * 4) as usize;
         let end = *list.add(index * 4 + 1) as usize;
-        assert!(start > 0 && start <= end && end <= CODE);
-        core::slice::from_raw_parts(start as *const u8, end - start)
+        assert!(start > 0 && start <= end && end <= top.min(1 << 30));
+        space::reserve(end);
+        core::slice::from_raw_parts((space::DIRECT + start) as *const u8, end - start)
     }
 }
 
@@ -155,7 +266,16 @@ unsafe extern "C" fn kernel(info: *const u32) -> ! {
         let mut parts: [&[u8]; 32] = [&[]; 32];
         let parts = &mut parts[..count as usize];
         for (i, part) in parts.iter_mut().enumerate() {
-            *part = module(list, i);
+            *part = module(list, i, top);
+        }
+        static mut CONTROL: depth::gpu::Page = depth::gpu::Page([0; 4096]);
+        DISPLAY = depth::gpu::Display::open(&raw mut CONTROL, |len| {
+            let buf = space::scratch(top, len)?;
+            let bus = (buf.as_ptr() as usize - space::DIRECT) as u64;
+            Some((buf, bus))
+        });
+        if (&*(&raw const DISPLAY)).is_none() {
+            BRIDGE = depth::media::graphics_mailbox().map(|p| composition::gpu::Queue::new(p));
         }
         if parts[0].starts_with(b"QSESSION 1\ndocument disk\n")
             || parts[0].starts_with(b"QSESSION 1\ndirectory disk\n")
@@ -183,12 +303,14 @@ struct Context {
     frame: [usize; 5],
     root: usize,
     remaining: usize,
+    frame_bytes: usize,
+    cpu_ms: u64,
+    heap: usize,
     parked_until: u64,
     serial: bool,
     request: [u8; 256],
     len: usize,
     handle: u32,
-    generation: u32,
 }
 
 const _: () = {
@@ -204,106 +326,81 @@ impl Context {
         frame: [0; 5],
         root: 0,
         remaining: 200,
+        frame_bytes: 0,
+        cpu_ms: 0,
+        heap: 0,
         parked_until: 0,
         serial: false,
         request: [0; 256],
         len: 0,
         handle: 0,
-        generation: 0,
     };
 }
 
 fn run(group: &mut composition::Group, top: usize) {
-    let mut physical = CODE;
-    let needed: usize = group
-        .iter()
-        .flatten()
-        .map(|job| space::footprint(job.image.size(), job.scope.has_ethernet()))
-        .sum();
-    if needed > top.saturating_sub(physical) {
-        for job in group.iter_mut().flatten() {
-            job.finish(Outcome::NoMemory);
-        }
-        return;
+    unsafe {
+        INPUT = None;
     }
-    let mut contexts = [const { Context::EMPTY }; WIDTH * 2];
+    unsafe { space::begin(top) }
+    let mut contexts = [const { Context::EMPTY }; SLOTS];
     for (slot, job) in group.iter().enumerate() {
         if let Some(job) = job {
-            unsafe { load(slot, physical, &job.image, &job.scope, &mut contexts[slot]) }
-            physical += space::footprint(job.image.size(), job.scope.has_ethernet());
+            unsafe { load(slot, &job.image, &job.scope, &mut contexts[slot]) }
+            if contexts[slot].root == 0 {
+                for job in group.iter_mut().flatten() {
+                    job.finish(Outcome::NoMemory);
+                }
+                return;
+            }
         }
     }
-    let mut children: composition::Group = [const { None }; WIDTH];
-    let stride = space::footprint(1024 * 1024, false);
+    let mut processes = composition::Processes::default();
     loop {
-        // Resolve process requests under the kernel page table. A parent owns
-        // its child's slot until wait consumes the outcome or the row ends.
-        for (slot, child) in children.iter_mut().enumerate() {
-            let (parents, workers) = contexts.split_at_mut(WIDTH);
-            let ctx = &mut parents[slot];
-            if ctx.len == 0 {
-                continue;
+        for (i, context) in contexts.iter_mut().enumerate() {
+            if context.root != 0 && group[i].as_ref().is_none_or(Job::finished) {
+                unsafe { space::release(i) }
+                *context = Context::EMPTY;
             }
-            let id = ctx.handle;
-            let status = match ctx.request[0] {
-                libquartz::WAIT if ctx.len != 1 => libquartz::INVALID,
-                libquartz::WAIT if id != ctx.generation || child.is_none() => libquartz::GONE,
-                libquartz::WAIT => {
-                    let Some(outcome) = child.as_ref().unwrap().outcome() else {
-                        continue;
-                    };
-                    *child = None;
-                    outcome.code() as i32
-                }
-                _ if child.is_some() || ctx.generation == i32::MAX as u32 => libquartz::FULL,
-                _ => match group[slot]
-                    .as_mut()
-                    .unwrap()
-                    .scope
-                    .child(id, &ctx.request[1..ctx.len])
-                {
-                    Err(error) => error,
-                    Ok(job) => {
-                        let base = physical + slot * stride;
-                        if space::footprint(job.image.size(), false) > top.saturating_sub(base) {
-                            ctx.len = 0;
-                            ctx.registers[14] = libquartz::FULL as usize;
-                            continue;
-                        }
-                        workers[slot] = Context::EMPTY;
-                        unsafe {
-                            load(
-                                WIDTH + slot,
-                                base,
-                                &job.image,
-                                &job.scope,
-                                &mut workers[slot],
-                            )
-                        }
-                        *child = Some(job);
-                        ctx.generation += 1;
-                        ctx.generation as i32
-                    }
-                },
-            };
-            ctx.registers[14] = status as usize; // saved rax
-            ctx.len = 0;
         }
         let mut progressed = false;
+        // Process requests run under the kernel page table. A pending wait
+        // keeps the saved request until its subtree finishes.
+        for slot in 0..SLOTS {
+            if contexts[slot].len == 0 || group[slot].as_ref().is_none_or(Job::finished) {
+                continue;
+            }
+            let request = contexts[slot].request;
+            let status = processes.request(
+                group,
+                slot,
+                contexts[slot].handle,
+                &request[..contexts[slot].len],
+                |i, job| {
+                    if contexts[i].root != 0 {
+                        unsafe { space::release(i) }
+                    }
+                    contexts[i] = Context::EMPTY;
+                    let Some(job) = job else { return true };
+                    unsafe { load(i, &job.image, &job.scope, &mut contexts[i]) }
+                    contexts[i].root != 0
+                },
+            );
+            if status != libquartz::AGAIN {
+                contexts[slot].registers[14] = status as usize;
+                contexts[slot].len = 0;
+                progressed = true;
+            }
+        }
         let mut frames = false;
         let mut serial = false;
-        for (slot, job) in group.iter_mut().chain(&mut children).enumerate() {
+        for (slot, job) in group.iter_mut().enumerate() {
             let Some(job) = job else { continue };
             if job.finished() || !job.scope.ready() {
                 continue;
             }
             let context = &mut contexts[slot];
             if context.len != 0 {
-                if slot < WIDTH {
-                    continue;
-                }
-                context.registers[14] = libquartz::DENIED as usize;
-                context.len = 0;
+                continue;
             }
             let now = MILLIS.load(Relaxed);
             if context.parked_until > now {
@@ -332,6 +429,7 @@ fn run(group: &mut composition::Group, top: usize) {
             match event {
                 256 => job.finish(Outcome::Fault),
                 257 => {
+                    context.cpu_ms += 10;
                     context.remaining -= 1;
                     if context.remaining == 0 {
                         job.finish(Outcome::Timeout);
@@ -360,9 +458,9 @@ fn run(group: &mut composition::Group, top: usize) {
     }
 }
 
-unsafe fn load(slot: usize, physical: usize, image: &Image, scope: &Scope, context: &mut Context) {
+unsafe fn load(slot: usize, image: &Image, scope: &Scope, context: &mut Context) {
     unsafe {
-        context.root = space::prepare(slot, physical, image, scope.has_ethernet(), || {
+        context.root = space::prepare(slot, image, scope.has_ethernet(), scope.shared(), || {
             image.load(core::slice::from_raw_parts_mut(
                 CODE as *mut u8,
                 image.size(),

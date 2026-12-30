@@ -93,7 +93,18 @@ pub(super) fn valid(group: &Group) -> bool {
     }
     owners.iter().all(|[r, w]| match (r, w) {
         (None, None) => true,
-        (Some(a), Some(b)) => a != b,
+        (Some(a), Some(b)) => {
+            a != b
+                || group
+                    .iter()
+                    .flatten()
+                    .nth(*a)
+                    .unwrap()
+                    .scope
+                    .providers
+                    .iter()
+                    .any(|p| matches!(p, Provider::Program(_)))
+        }
         _ => false,
     })
 }

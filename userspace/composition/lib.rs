@@ -1,4 +1,6 @@
 #![no_std]
+pub mod gpu;
+mod imports;
 
 use libquartz::{
     Binding, DENIED, DOCUMENT, END, GONE, Launch, MAX_BINDINGS, READ, REVISION, TERMINAL, WRITE,
@@ -8,7 +10,7 @@ use libquartz::{
 pub mod gem;
 #[path = "../gem/load.rs"]
 mod load;
-pub use load::{LAUNCH, load};
+pub use load::{LAUNCH, ROOT, load, mount_volume, packed, read_volume, volume};
 #[path = "../linker/image.rs"]
 mod image;
 pub use image::{Image, MAX_GEM, MAX_TEXT};
@@ -25,39 +27,52 @@ pub enum Error {
 #[derive(Clone, Copy)]
 enum Provider<'a> {
     Program(&'a [u8]),
+    Shared,
     Console,
-    Clock,
+    Clock(u64),
+    ProcessClock,
+    Media(u16, usize),
     Ethernet,
     Serial,
     File(cache::Reader<'a>),
+    Asset(&'a cache::Assets<'a>, usize, usize, usize),
     Directory(tree::Directory<'a>),
     Replacement,
     Stream(usize, &'a Stream),
-    Document(&'a [u8], bool),
+    Document(&'a [u8], usize, bool),
     Gone,
 }
 
+#[path = "../chert/archive.rs"]
+pub mod archive;
 #[path = "../chert/cache.rs"]
 pub mod cache;
 #[path = "../chert/document.rs"]
 mod document;
 #[path = "../chert/layout.rs"]
 pub mod layout;
+#[path = "../chert/scan.rs"]
+pub mod scan;
 #[path = "../chert/store.rs"]
 pub mod store;
 #[path = "../chert/tree.rs"]
 mod tree;
 use libquartz::{CREATE, DIRECTORY, FULL, INVALID, LIST, MISSING, OPEN};
+mod process;
 mod session;
+pub use process::Processes;
 mod stream;
 use libquartz::{AGAIN, STREAM};
-pub use session::{Group, Job, Outcome, WIDTH, session};
+pub use session::{Group, Job, Outcome, SLOTS, WIDTH, growth, session};
 use stream::Stream;
 
 pub struct Scope<'a> {
-    bindings: [Binding; MAX_BINDINGS],
-    providers: [Provider<'a>; MAX_BINDINGS],
+    bindings: [Binding; libquartz::MAX_HANDLES],
+    providers: [Provider<'a>; libquartz::MAX_HANDLES],
     count: usize,
+    mode: [u16; 2],
+    interactive: bool,
+    gpu: bool,
     edited: bool,
     waiting: Option<usize>,
     nonblocking: u8,
@@ -73,9 +88,12 @@ impl<'a> Scope<'a> {
             interface: 0,
             revision: 0,
             rights: 0,
-        }; MAX_BINDINGS],
-        providers: [Provider::Gone; MAX_BINDINGS],
+        }; libquartz::MAX_HANDLES],
+        providers: [Provider::Gone; libquartz::MAX_HANDLES],
         count: 0,
+        mode: [320, 200],
+        interactive: false,
+        gpu: false,
         edited: false,
         waiting: None,
         nonblocking: 0,
@@ -97,65 +115,12 @@ impl<'a> Scope<'a> {
         }
         let plan = core::str::from_utf8(plan).map_err(|_| Error::Plan)?;
         let mut scope = Self::EMPTY;
-        let mut imports = [Binding::default(); MAX_BINDINGS];
-        let mut required = [false; MAX_BINDINGS];
-        let mut poll = [false; MAX_BINDINGS];
-        let mut count = 0;
-        for line in contract.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let mut fields = line.split_ascii_whitespace();
-            let name = fields.next().ok_or(Error::Contract)?.as_bytes();
-            if name.len() > 16
-                || !name.iter().all(|c| c.is_ascii_lowercase() || *c == b'-')
-                || count == MAX_BINDINGS
-            {
-                return Err(Error::Contract);
-            }
-            let mut entry = Binding::default();
-            entry.name[..name.len()].copy_from_slice(name);
-            if imports[..count].iter().any(|old| old.name == entry.name) {
-                return Err(Error::Contract);
-            }
-            (entry.interface, entry.rights) = match (fields.next(), fields.next(), fields.next()) {
-                (Some("document"), Some("1"), Some("read")) => (DOCUMENT, READ as u8),
-                (Some("document"), Some("1"), Some("write")) => (DOCUMENT, WRITE as u8),
-                (Some("directory"), Some("1"), Some("read")) => (DIRECTORY, READ as u8),
-                (Some("directory"), Some("1"), Some("edit")) => (DIRECTORY, (READ | WRITE) as u8),
-                (Some("program"), Some("1"), Some("execute")) => {
-                    (libquartz::PROGRAM, libquartz::EXECUTE as u8)
-                }
-                (Some("clock"), Some("1"), Some("read")) => (libquartz::CLOCK, READ as u8),
-                (Some("ethernet"), Some("1"), Some("frames")) => {
-                    (libquartz::ETHERNET, (READ | WRITE) as u8)
-                }
-                (Some("terminal"), Some("1"), Some("write")) => (TERMINAL, WRITE as u8),
-                (Some("stream"), Some("1"), Some(mode @ ("try-read" | "try-write"))) => {
-                    poll[count] = true;
-                    (STREAM, if mode == "try-read" { READ } else { WRITE } as u8)
-                }
-                (Some("stream"), Some("1"), Some("try-duplex")) => {
-                    poll[count] = true;
-                    (STREAM, (READ | WRITE) as u8)
-                }
-                (Some("stream"), Some("1"), Some("read")) => (STREAM, READ as u8),
-                (Some("stream"), Some("1"), Some("write")) => (STREAM, WRITE as u8),
-                _ => return Err(Error::Incompatible),
-            };
-            entry.revision = 1;
-            required[count] = match fields.next() {
-                Some("required") => true,
-                Some("optional") => false,
-                _ => return Err(Error::Contract),
-            };
-            if fields.next().is_some() {
-                return Err(Error::Contract);
-            }
-            imports[count] = entry;
-            count += 1;
-        }
-
+        let imports::Contract {
+            mut imports,
+            required,
+            poll,
+            count,
+        } = imports::parse(contract)?;
         for line in plan.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -171,6 +136,9 @@ impl<'a> Scope<'a> {
                 return Err(Error::Plan);
             }
             let source = fields.next().ok_or(Error::Plan)?;
+            if entry.interface == libquartz::SHARED && scope.shared().is_some() {
+                return Err(Error::Plan);
+            }
             let provider = if let Some(parent) = parent {
                 let handle = source.parse::<usize>().map_err(|_| Error::Plan)?;
                 let i = handle
@@ -180,15 +148,32 @@ impl<'a> Scope<'a> {
                 let grant = parent.bindings[i];
                 if grant.interface != entry.interface
                     || grant.revision != entry.revision
-                    || grant.rights != entry.rights
+                    || grant.rights & entry.rights != entry.rights
                 {
                     return Err(Error::Incompatible);
                 }
                 match parent.providers[i] {
-                    Provider::Document(_, false) | Provider::Clock => parent.providers[i],
+                    Provider::Shared => Provider::Shared,
+                    Provider::Document(data, pos, false) => {
+                        Provider::Document(&data[pos..], 0, false)
+                    }
+                    Provider::Clock(_) | Provider::ProcessClock | Provider::Program(_) => {
+                        parent.providers[i]
+                    }
+                    Provider::Stream(link, _) => {
+                        if scope.providers.iter().zip(&scope.bindings).any(|(p,b)| matches!(p,Provider::Stream(n,_) if *n == link && b.rights == grant.rights)) {
+                            return Err(Error::Incompatible);
+                        }
+                        parent.providers[i]
+                    }
                     Provider::Console if parent.capture.is_none() => Provider::Console,
                     _ => return Err(Error::Incompatible),
                 }
+            } else if source == "shared" {
+                if entry.interface != libquartz::SHARED {
+                    return Err(Error::Incompatible);
+                }
+                Provider::Shared
             } else if source == "program" {
                 if entry.interface != libquartz::PROGRAM {
                     return Err(Error::Incompatible);
@@ -203,7 +188,14 @@ impl<'a> Scope<'a> {
                     .ok_or(Error::Missing)?;
                 Image::parse(bytes)?;
                 Provider::Program(bytes)
-            } else if matches!(source, "view" | "edit") {
+            } else if source == "mounted" {
+                if entry.interface != DIRECTORY || entry.rights != READ as u8 {
+                    return Err(Error::Incompatible);
+                }
+                let io = tree.and_then(|t| t.1).ok_or(Error::Missing)?;
+                let root = fields.next().ok_or(Error::Plan)?;
+                Provider::Directory(tree::Directory::mounted(io, root).ok_or(Error::Missing)?)
+            } else if matches!(source, "view" | "edit" | "archive") {
                 let editable = source == "edit";
                 if entry.interface != DIRECTORY
                     || editable != (entry.rights as u32 & WRITE != 0)
@@ -211,6 +203,22 @@ impl<'a> Scope<'a> {
                 {
                     return Err(Error::Incompatible);
                 }
+                let tree = if source == "archive" {
+                    let n = fields
+                        .next()
+                        .ok_or(Error::Plan)?
+                        .parse::<usize>()
+                        .map_err(|_| Error::Plan)?;
+                    let bytes = *docs
+                        .get(n.checked_sub(1).ok_or(Error::Plan)?)
+                        .ok_or(Error::Missing)?;
+                    if !layout::archive(bytes) {
+                        return Err(Error::Plan);
+                    }
+                    Some((bytes, None))
+                } else {
+                    tree
+                };
                 let root = fields.next().ok_or(Error::Plan)?;
                 Provider::Directory(
                     tree::Directory::bind(tree.ok_or(Error::Missing)?, root, editable)
@@ -235,11 +243,68 @@ impl<'a> Scope<'a> {
                     .map_err(|_| Error::Plan)?;
                 let i = number.checked_sub(1).ok_or(Error::Plan)?;
                 Provider::Stream(i, links.get(i).ok_or(Error::Missing)?)
-            } else if source == "monotonic" {
+            } else if matches!(source, "video" | "events" | "playback") {
+                let kind = match source {
+                    "video" => libquartz::DISPLAY,
+                    "events" => libquartz::INPUT,
+                    _ => libquartz::AUDIO,
+                };
+                if entry.interface != kind {
+                    return Err(Error::Incompatible);
+                }
+                if scope
+                    .providers
+                    .iter()
+                    .any(|p| matches!(p,Provider::Media(k,_) if *k==kind))
+                {
+                    return Err(Error::Plan);
+                }
+                if kind == libquartz::DISPLAY && entry.rights as u32 & READ != 0 {
+                    if let Some(size) = fields.next() {
+                        let (w, h) = size.split_once('x').ok_or(Error::Plan)?;
+                        let w: u16 = w.parse().map_err(|_| Error::Plan)?;
+                        let h: u16 = h.parse().map_err(|_| Error::Plan)?;
+                        if !(320..=1920).contains(&w) || w % 8 != 0 || !(200..=1080).contains(&h) {
+                            return Err(Error::Plan);
+                        }
+                        scope.mode = [w, h];
+                        scope.interactive = match fields.next() {
+                            None => false,
+                            Some("interactive") => true,
+                            Some("gpu") => {
+                                scope.gpu = true;
+                                true
+                            }
+                            _ => return Err(Error::Plan),
+                        };
+                    }
+                }
+                if kind == libquartz::INPUT
+                    && entry.rights as u32 & WRITE != 0
+                    && fields.next() != Some("capture")
+                {
+                    return Err(Error::Plan);
+                }
+                Provider::Media(kind, 0)
+            } else if matches!(source, "monotonic" | "epoch" | "process-time") {
                 if entry.interface != libquartz::CLOCK {
                     return Err(Error::Incompatible);
                 }
-                Provider::Clock
+                match source {
+                    "process-time" => Provider::ProcessClock,
+                    "epoch" => {
+                        let seconds: u64 = fields
+                            .next()
+                            .ok_or(Error::Plan)?
+                            .parse()
+                            .map_err(|_| Error::Plan)?;
+                        if seconds > 253402300799 {
+                            return Err(Error::Plan);
+                        }
+                        Provider::Clock(seconds * 1000)
+                    }
+                    _ => Provider::Clock(0),
+                }
             } else if source == "serial-console" {
                 if entry.interface != STREAM || entry.rights != (READ | WRITE) as u8 {
                     return Err(Error::Incompatible);
@@ -273,7 +338,7 @@ impl<'a> Scope<'a> {
                     Some("once") => true,
                     _ => return Err(Error::Plan),
                 };
-                Provider::Document(data, once)
+                Provider::Document(data, 0, once)
             };
             if fields.next().is_some() {
                 return Err(Error::Plan);
@@ -304,8 +369,8 @@ impl<'a> Scope<'a> {
     ) -> Launch {
         Launch {
             revision: REVISION,
-            count: self.count as u32,
-            bindings: self.bindings,
+            count: self.bindings.iter().take_while(|b| b.handle != 0).count() as u32,
+            bindings: core::array::from_fn(|i| self.bindings[i]),
             read_fn,
             write_fn,
             resolve_fn,
@@ -322,6 +387,86 @@ impl<'a> Scope<'a> {
         Some(&mut self.providers[index])
     }
 
+    pub fn mode(&self) -> [u16; 2] {
+        self.mode
+    }
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+    pub fn capture(&mut self, h: u32) -> bool {
+        matches!(
+            self.provider(h, WRITE),
+            Some(Provider::Media(libquartz::INPUT, _))
+        )
+    }
+
+    pub fn has_media(&self) -> bool {
+        self.providers
+            .iter()
+            .any(|p| matches!(p, Provider::Media(..)))
+    }
+
+    pub fn input(&mut self, h: u32) -> bool {
+        matches!(
+            self.provider(h, READ),
+            Some(Provider::Media(libquartz::INPUT, _))
+        )
+    }
+
+    pub fn graphics(&mut self, h: u32) -> bool {
+        matches!(
+            self.provider(h, READ | WRITE),
+            Some(Provider::Media(libquartz::DISPLAY, usize::MAX))
+        )
+    }
+
+    pub fn playback(
+        &mut self,
+        commands_available: bool,
+        h: u32,
+        data: &[u8],
+        video: impl FnOnce(usize, &[u8], bool) -> bool,
+        audio: impl FnOnce(&[u8]) -> i32,
+    ) -> Option<i32> {
+        let stride = self.mode[0] as usize * 4;
+        let size = stride * self.mode[1] as usize;
+        let interactive = self.interactive;
+        let gpu = self.gpu && commands_available;
+        let Provider::Media(kind, pos) = self.provider(h, WRITE)? else {
+            return None;
+        };
+        let n = data.len();
+        Some(match *kind {
+            // Only switch at a frame boundary after explicit protocol selection.
+            libquartz::DISPLAY if gpu && matches!(*pos, 0 | usize::MAX) && data == b"QG1" => {
+                *pos = usize::MAX;
+                3
+            }
+            libquartz::DISPLAY if *pos == usize::MAX => {
+                if n == 0 || n % 4 != 0 || !video(usize::MAX, data, data == [0; 4]) {
+                    return Some(-1);
+                }
+                n as i32
+            }
+            libquartz::DISPLAY if n > 0 && n % 4 == 0 && *pos + n <= size => {
+                if !video(*pos, data, interactive && *pos + n == size) {
+                    return Some(-1);
+                }
+                *pos = (*pos + n) % size;
+                n as i32
+            }
+            libquartz::AUDIO if n == 1920 => audio(data),
+            _ => -1,
+        })
+    }
+
+    pub fn shared(&self) -> Option<bool> {
+        self.bindings[..self.count]
+            .iter()
+            .find(|b| b.interface == libquartz::SHARED)
+            .map(|b| b.rights as u32 & WRITE != 0)
+    }
+
     pub fn has_ethernet(&self) -> bool {
         self.providers
             .iter()
@@ -333,7 +478,9 @@ impl<'a> Scope<'a> {
     }
 
     pub fn nonblocking(&self, handle: u32) -> bool {
-        handle != 0 && handle as usize <= self.count && self.nonblocking & (1 << (handle - 1)) != 0
+        handle != 0
+            && handle as usize <= MAX_BINDINGS
+            && self.nonblocking & (1 << (handle - 1)) != 0
     }
 
     pub fn serial(&mut self, handle: u32) -> bool {
@@ -347,10 +494,24 @@ impl<'a> Scope<'a> {
         )
     }
 
-    pub fn read(&mut self, handle: u32, buffer: &mut [u8], now_ms: impl FnOnce() -> u64) -> i32 {
+    pub fn read(
+        &mut self,
+        handle: u32,
+        buffer: &mut [u8],
+        now_ms: impl FnOnce() -> u64,
+        cpu_ms: impl FnOnce() -> Option<u64>,
+    ) -> i32 {
         let Some(provider) = self.provider(handle, READ) else {
             return DENIED;
         };
+        if let Provider::Asset(source, start, pos, len) = provider {
+            let n = buffer.len().min(*len - *pos);
+            if n > 0 && (source.read)(*start + *pos, &mut buffer[..n]).is_none() {
+                return GONE;
+            }
+            *pos += n;
+            return n as i32;
+        }
         if let Provider::File(file) = provider {
             return file.read(buffer);
         }
@@ -358,14 +519,28 @@ impl<'a> Scope<'a> {
             return dir.read(buffer);
         }
         match *provider {
-            Provider::Clock => {
+            Provider::Media(libquartz::DISPLAY, _) if buffer.len() == 8 => {
+                buffer[..2].copy_from_slice(&self.mode[0].to_le_bytes());
+                buffer[2..4].copy_from_slice(&self.mode[1].to_le_bytes());
+                buffer[4..].copy_from_slice(&u32::from(self.interactive).to_le_bytes());
+                8
+            }
+            Provider::Clock(_) | Provider::ProcessClock => {
                 if buffer.len() != 8 {
                     return libquartz::INVALID;
                 }
-                buffer.copy_from_slice(&now_ms().to_le_bytes());
+                let ms = match *provider {
+                    Provider::Clock(base) => base.checked_add(now_ms()),
+                    _ => cpu_ms(),
+                };
+                let Some(ms) = ms else {
+                    return libquartz::INVALID;
+                };
+                buffer.copy_from_slice(&ms.to_le_bytes());
                 8
             }
-            Provider::Document(bytes, once) => {
+            Provider::Document(data, pos, once) => {
+                let bytes = &data[pos..];
                 let count =
                     bytes
                         .len()
@@ -378,7 +553,7 @@ impl<'a> Scope<'a> {
                 *provider = if once {
                     Provider::Gone
                 } else {
-                    Provider::Document(&bytes[count..], false)
+                    Provider::Document(data, pos + count, false)
                 };
                 count as i32
             }
@@ -399,6 +574,43 @@ impl<'a> Scope<'a> {
     }
 
     pub fn resolve(&mut self, handle: u32, request: &[u8]) -> i32 {
+        if let [libquartz::SEEK, origin, rest @ ..] = request {
+            let Ok(raw) = rest.try_into() else {
+                return INVALID;
+            };
+            let (pos, len) = match self.provider(handle, READ) {
+                Some(Provider::Document(data, pos, false)) => (pos, data.len()),
+                Some(Provider::Asset(_, _, pos, len)) => (pos, *len),
+                Some(Provider::File(file)) => (&mut file.pos, file.len),
+                _ => return DENIED,
+            };
+            let base = match origin {
+                0 => 0,
+                1 => *pos,
+                2 => len,
+                _ => return INVALID,
+            };
+            let Some(next) = base
+                .checked_add_signed(i64::from_le_bytes(raw) as isize)
+                .filter(|n| *n <= len && *n <= i32::MAX as usize)
+            else {
+                return INVALID;
+            };
+            *pos = next;
+            return next as i32;
+        }
+        if request == [libquartz::RELEASE] {
+            let i = handle.wrapping_sub(1) as usize;
+            if i >= self.count
+                || self.bindings[i].handle != 0
+                || self.bindings[i].rights != READ as u8
+            {
+                return DENIED;
+            }
+            self.providers[i] = Provider::Gone;
+            self.bindings[i].rights = 0;
+            return 0;
+        }
         match self.resolve_checked(handle, request) {
             Ok(handle) => handle,
             Err(error) => error,
@@ -418,20 +630,29 @@ impl<'a> Scope<'a> {
             (name, None)
         };
         let mut buf = [0; 255];
-        let path = dir.path(name, &mut buf)?;
-        if self.count == MAX_BINDINGS {
+        let root = action == LIST && name.is_empty();
+        let path = if root { "" } else { dir.path(name, &mut buf)? };
+        let i = self.bindings[..self.count]
+            .iter()
+            .position(|b| b.rights == 0)
+            .unwrap_or(self.count);
+        if i == libquartz::MAX_HANDLES {
             return Err(FULL);
         }
         let (provider, rights) = match action {
             OPEN => (dir.open(path).ok_or(MISSING)?, READ),
+            LIST if root => (Provider::Directory(dir.listing()), READ),
             LIST => (Provider::Directory(dir.child(path).ok_or(MISSING)?), READ),
             _ => {
-                if !dir.editable || self.edited {
+                if !dir.editable || (self.edited && action != CREATE) {
                     return Err(DENIED);
                 }
                 let draft = self.draft.as_mut().ok_or(DENIED)?;
                 if draft.overflowed() {
                     return Err(FULL);
+                }
+                if self.edited && draft.contents().is_none() {
+                    return Err(DENIED);
                 }
                 dir.edit(action, path, destination, draft)?;
                 self.edited = true;
@@ -441,11 +662,10 @@ impl<'a> Scope<'a> {
                 (Provider::Replacement, WRITE)
             }
         };
-        let i = self.count;
-        self.count += 1;
+        self.count = self.count.max(i + 1);
         self.providers[i] = provider;
         self.bindings[i].rights = rights as u8;
-        Ok(self.count as i32)
+        Ok((i + 1) as i32)
     }
 
     pub fn seal(&mut self, handle: u32) -> i32 {
@@ -457,7 +677,13 @@ impl<'a> Scope<'a> {
         if !matches!(self.provider(handle, WRITE), Some(Provider::Replacement)) {
             return DENIED;
         }
-        self.draft.as_mut().map_or(DENIED, |draft| draft.seal())
+        let result = self.draft.as_mut().map_or(DENIED, |draft| draft.seal());
+        let i = handle as usize - 1;
+        if result == 0 && self.bindings[i].handle == 0 {
+            self.providers[i] = Provider::Gone;
+            self.bindings[i].rights = 0;
+        }
+        result
     }
 
     pub fn write(&mut self, handle: u32, bytes: &[u8], output: fn(&[u8]) -> i32) -> i32 {

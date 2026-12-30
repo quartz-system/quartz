@@ -8,6 +8,7 @@ use std::{
 
 pub trait Files {
     const LIMIT: usize = BUNDLE_LIMIT;
+    fn is_file(&self, app: &str) -> io::Result<bool>;
     fn exists(&self, app: &str) -> io::Result<bool>;
     fn mkdir(&self, path: &str) -> io::Result<()>;
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
@@ -24,6 +25,25 @@ pub fn bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn linked(
+    main: &[u8],
+    mut asset: impl FnMut(&str) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<u8>> {
+    if !main.starts_with(b"QLINK 1\n") {
+        return Ok(main.to_vec());
+    }
+    let mut bytes = Vec::new();
+    for key in name::modules(main).ok_or(invalid("invalid private module list"))? {
+        let part = asset(key)?;
+        require(
+            part.len() <= MAX_GEM - bytes.len(),
+            "private modules too large",
+        )?;
+        bytes.extend(part);
+    }
+    Ok(bytes)
+}
+
 fn validate(bytes: &[u8]) -> io::Result<()> {
     Image::parse(bytes).map_err(|_| io::Error::other("invalid gem executable"))?;
     Ok(())
@@ -34,11 +54,13 @@ pub mod admin;
 #[path = "manage/build.rs"]
 pub mod build;
 #[path = "manage/bundle.rs"]
-mod bundle;
+pub(crate) mod bundle;
 #[path = "manage/catalog.rs"]
 mod catalog;
 #[path = "choice.rs"]
 mod choice;
+#[path = "manage/portable.rs"]
+pub(crate) mod portable;
 pub type Selector = fn(&[u8]) -> io::Result<u32>;
 pub fn select(mut input: &[u8]) -> io::Result<u32> {
     choice::choose(|buf| input.read(buf).ok())
@@ -51,7 +73,7 @@ pub mod digest;
 #[path = "manage/history.rs"]
 pub mod history;
 #[path = "manage/transport.rs"]
-mod transport;
+pub(crate) mod transport;
 pub use transport::host;
 #[path = "manage/trust.rs"]
 pub mod trust;
@@ -105,6 +127,12 @@ pub fn run<F: Files>(
         return Err(invalid("expected NAME.gem"));
     };
     require(name::candidate(app) && app.len() <= 175, "invalid gem name")?;
+    if let [input] = rest
+        && (matches!(op, "install" | "update")
+            || (matches!(op, "rollback" | "verify") && input == "--file"))
+    {
+        return portable::change(files, op, app, &base.join(input), policy.as_deref());
+    }
     let (rest, flags) = match op {
         "install-from" if rest.len() >= 3 => rest.split_at(3),
         "attach" if rest.len() >= 2 => rest.split_at(2),
@@ -112,26 +140,65 @@ pub fn run<F: Files>(
         _ => (rest, &[][..]),
     };
     let install = matches!(op, "install" | "install-from");
-    let selection = || files.read(&format!("{app}/current"));
+    // A directory has a selector. A portable file carries no subscription.
+    let track = format!(".track-{app}");
+    let packed = if !install && files.is_file(app)? {
+        Some(files.read(app)?)
+    } else {
+        None
+    };
+    let portable = packed.is_some() || op == "install-from";
+    let selection = || {
+        if portable {
+            if files.exists(&track)? {
+                files.read(&track)
+            } else {
+                Ok(Vec::new())
+            }
+        } else {
+            files.read(&format!("{app}/current"))
+        }
+    };
     let raw = if install {
         require(!files.exists(app)?, "already installed")?;
         Vec::new()
     } else {
         selection()?
     };
+    let bound = packed.as_ref().map(|data| digest::digest(data));
+    let record = match &bound {
+        Some(hash) => raw.strip_prefix(hash.as_bytes()).unwrap_or_default(),
+        None => &raw[..],
+    };
     let mut state = if install {
         name::Selection::default()
+    } else if portable && record.is_empty() {
+        name::Selection {
+            active: "local",
+            bundle: true,
+            ..Default::default()
+        }
     } else {
-        name::selection(&raw).ok_or(invalid("invalid selection"))?
+        name::selection(record).ok_or(invalid("invalid selection"))?
     };
+    if portable && !install && op == "rollback" && rest.is_empty() {
+        return portable::change(files, op, app, base, policy.as_deref());
+    }
+    if portable && op == "update" {
+        return Err(invalid("update a packed gem with a single FILE argument"));
+    }
     let staged = format!(".stage-{app}");
     let dir = if install { &staged } else { app };
     let active = state.active;
     let current = || {
+        if let Some(data) = &packed {
+            return portable::check(data, Some(trust()?))?.ok_or(invalid("unsigned release"));
+        }
         let b = Bundle::installed(files, &format!("{app}/{active}"), trust()?)?;
         require(b.version == active, "wrong installed version")?;
         Ok::<_, io::Error>(b)
     };
+    let attached;
     let candidate;
     let repository;
     let mut bundle = None;
@@ -149,12 +216,21 @@ pub fn run<F: Files>(
             return Ok(());
         }
         ("status", []) => {
+            if portable && state.repository.is_none() {
+                println!("detached");
+            }
             print!("{}", encode(state));
             return Ok(());
         }
         ("export", [dest]) if state.bundle => {
             let release = current()?;
             let root = base.join(dest);
+            if let Some(data) = &packed {
+                use std::io::Write;
+                let mut file = File::create_new(root)?;
+                file.write_all(data)?;
+                return file.sync_all();
+            }
             std::fs::create_dir(&root)?;
             for (key, data) in release.files {
                 let path = root.join(key);
@@ -197,6 +273,10 @@ pub fn run<F: Files>(
                 None,
                 trust()?,
             )?;
+            if portable {
+                attached = old.version;
+                state.active = &attached;
+            }
             repository = id;
             state.repository = Some((&repository, channel, source));
             println!("candidate {}", next.version);
@@ -214,7 +294,7 @@ pub fn run<F: Files>(
                 Some((repo, Some(source))),
                 trust()?,
             )?;
-            if next.version == active {
+            if next.version == old.version {
                 return Ok(());
             }
             require(next.serial > old.serial, "refusing downgrade")?;
@@ -285,6 +365,34 @@ pub fn run<F: Files>(
         }
         _ => return Err(invalid("invalid command arguments or incomplete release")),
     }
+    if portable {
+        if !install {
+            require(selection()? == raw, "subscription changed during operation")?;
+        }
+        let hash = if let Some(release) = bundle {
+            let bytes = portable::pack(release, F::LIMIT)?;
+            if let Some(old) = packed {
+                portable::replace(files, app, &old, &bytes, true)?;
+            } else {
+                portable::install(files, app, &bytes)?;
+            }
+            digest::digest(&bytes)
+        } else {
+            require(
+                files.read(app)? == packed.unwrap(),
+                "gem changed during operation",
+            )?;
+            bound.unwrap()
+        };
+        let record = format!("{hash}{}", encode(state));
+        return files.write(&track, record.as_bytes()).map_err(|e| {
+            if bundle.is_some() {
+                invalid(&format!("gem published, subscription not saved: {e}"))
+            } else {
+                e
+            }
+        });
+    }
     if bundle.is_some() || single.is_some() {
         require(
             state.active != active && state.previous != Some(state.active),
@@ -335,7 +443,34 @@ pub fn snapshot(
     docs: &[String],
     base: &Path,
 ) -> io::Result<Vec<Vec<u8>>> {
-    let mut release = Bundle::installed(files, dir, policy)?;
+    launch(
+        Bundle::installed(files, dir, policy)?,
+        expected,
+        plan,
+        docs,
+        base,
+    )
+}
+
+pub fn packed_snapshot(
+    data: &[u8],
+    expected: &str,
+    policy: &Path,
+    plan: &Path,
+    docs: &[String],
+    base: &Path,
+) -> io::Result<Vec<Vec<u8>>> {
+    let tree = super::archive::open(data).ok_or(invalid("invalid archive"))?;
+    launch(portable::signed(tree, policy)?, expected, plan, docs, base)
+}
+
+fn launch(
+    release: Bundle,
+    expected: &str,
+    plan: &Path,
+    docs: &[String],
+    base: &Path,
+) -> io::Result<Vec<Vec<u8>>> {
     require(
         format!("{}/{}", release.publisher, release.app) == expected,
         "unexpected publisher or application",
@@ -345,7 +480,7 @@ pub fn snapshot(
         !plan.starts_with(b"QSESSION ") && docs.len() <= 8,
         "expected a single launch plan",
     )?;
-    let mut parts = vec![plan, release.files.remove("main").unwrap()];
+    let mut parts = vec![plan, bundle::executable(&release.files)?];
     let mut remaining = 5 * 1024 * 1024;
     for arg in docs {
         let data = if let Some(key) = arg.strip_prefix("--asset=") {

@@ -1,0 +1,30 @@
+name: Engineering budget
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  budget:
+    name: Line budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: quartz
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Check nonblank lines
+        run: |
+          checker=quartz/tools/budget/ci.rs
+          if [ -f base/tools/budget/ci.rs ]; then checker=base/tools/budget/ci.rs; fi
+          rustc --edition 2024 "$checker" -o budget
+          ./budget quartz ${{ github.event_name == 'pull_request' && 'base' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

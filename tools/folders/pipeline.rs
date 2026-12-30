@@ -1,5 +1,6 @@
 //! Exercise the independent depot executable when checked out beside quartz.
 use super::packages;
+use crate::fixture;
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -24,13 +25,10 @@ pub fn start(root: &Path) -> Option<Server> {
         || fs::metadata(source).unwrap().modified().unwrap()
             > fs::metadata("depot").unwrap().modified().unwrap()
     {
-        assert!(
+        crate::run(
             Command::new("rustc")
                 .args(["--edition=2024", "-o", "depot"])
-                .arg(source)
-                .status()
-                .unwrap()
-                .success()
+                .arg(source),
         );
     }
     let mut child = Command::new("./depot")
@@ -56,21 +54,18 @@ pub fn verify() {
     let root = temp.0.join("repo");
     let keys = packages::signed_example(&root, false);
     let key = keys.0.join("repository");
-    let runner = fs::canonicalize("./runner").unwrap();
+    let invoke = |args: &[&str]| {
+        let args = [args, &["--trust", "repo.trust"]].concat();
+        crate::bundles::gem_at(&temp.0, &args)
+    };
     let call = |args: &[&str]| {
-        let result = Command::new(&runner)
-            .current_dir(&temp.0)
-            .arg("gem")
-            .args(args)
-            .args(["--trust", "repo.trust"])
-            .output()
-            .unwrap();
+        let result = invoke(args);
         assert!(result.status.success(), "{args:?}: {result:?}");
     };
     let publish = |n: &str| call(&["publish", "repo", "repo", "local", n, key.to_str().unwrap()]);
     let channels = root.join("channels");
     let full = fs::read(&channels).unwrap();
-    fs::write(&channels, "stable quartz document 1\n").unwrap();
+    fixture(&channels, "stable quartz document 1\n");
     publish("3");
     let promote = ["promote", "repo", "store"];
     call(&promote);
@@ -82,37 +77,31 @@ pub fn verify() {
     let old = fs::read(root.join("catalog")).unwrap();
     assert_eq!(tide.fetch(&catalog_url, old.len(), None).unwrap(), old);
     fs::create_dir(temp.0.join("apps")).unwrap();
-    call(&[
-        "install-from",
-        "apps",
-        "Book.gem",
-        &url,
-        "local/stable",
-        "quartz/document",
-        "--cache",
-        "cache",
-    ]);
-    let state = temp.0.join("apps/Book.gem/current");
-    assert!(fs::read(&state).unwrap().starts_with(b"1\n"));
-    fs::write(channels, full).unwrap();
+    let install = |app: &str, mode: &str| {
+        let args = [
+            "install-from",
+            "apps",
+            app,
+            &url,
+            "local/stable",
+            "quartz/document",
+            mode,
+            "cache",
+        ];
+        call(&args);
+    };
+    install("Book.gem", "--cache");
+    let state = temp.0.join("apps/.track-Book.gem");
+    assert!(fs::read(&state).unwrap()[64..].starts_with(b"1\n"));
+    fixture(channels, full);
     publish("4");
     let before = fs::read(store.join("current")).unwrap();
     let asset = root.join("quartz/document/2/assets/sample.txt");
     let original = fs::read(&asset).unwrap();
-    fs::write(&asset, "bad").unwrap();
-    assert!(
-        !Command::new(&runner)
-            .current_dir(&temp.0)
-            .arg("gem")
-            .args(promote)
-            .args(["--trust", "repo.trust"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    fixture(&asset, "bad");
+    assert!(!invoke(&promote).status.success());
     assert_eq!(before, fs::read(store.join("current")).unwrap());
-    fs::write(asset, original).unwrap();
+    fixture(asset, original);
     call(&promote);
     // Keep the guest across promotion and cross depot's 32-request socket cap twice.
     let current = fs::read(root.join("catalog")).unwrap();
@@ -126,18 +115,9 @@ pub fn verify() {
     drop(tide);
     println!("PASS tide read 65 catalogs across promotion and depot connection limits");
     call(&["sync", "apps", "Book.gem", &url, "--cache", "cache"]);
-    assert!(fs::read(state).unwrap().starts_with(b"2\n1\n"));
+    assert!(fs::read(state).unwrap()[64..].starts_with(b"2\n"));
     drop(server);
-    call(&[
-        "install-from",
-        "apps",
-        "Copy.gem",
-        &url,
-        "local/stable",
-        "quartz/document",
-        "--offline",
-        "cache",
-    ]);
+    install("Copy.gem", "--offline");
     call(&["verify", "apps", "Copy.gem"]);
     println!("PASS depot publish, failed promotion, live update and offline install");
 }

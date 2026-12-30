@@ -4,6 +4,130 @@
 
 Install a standalone release first. Attaching a repository records where to look for updates. It never swaps the running app. Detaching works offline and keeps your release history.
 
+To package a local Rust application, start with [Build a gem from a Mica recipe](recipes.md).
+
+## One file, two views
+
+The target design keeps the same uncompressed `.gem` file when you download, install, move or upload an app. Launch opens its entry point. Show Contents opens its chert directory. A file manager can read an optional icon without launching the app. User files, permissions and update subscriptions stay outside the gem.
+
+## Can an application update itself?
+
+Proposed policy. Launching an app gives it access to its code. Replacing the installed copy requires a separate grant from its owner.
+
+For example, a Steam gem could keep a small launcher in the gem and download its client into a private profile. A separate writable library binding would let it manage games on another volume. Neither grant lets it replace the shared launcher for other users.
+
+To update the launcher itself, the owner could authorize updates for that installation. Stage a replacement, verify it against the owner's publisher policy and switch atomically. Keep the previous version for rollback. A local edit changes the signed contents and must be identified as a modified copy. Repository attachment is independent of this permission.
+
+## Installation as a composition
+
+Agreed design. The preview implements parts of this workflow.
+
+Put a gem in a configured Applications directory and that copy is installed. With no other choices saved, the directory entry is enough. A launch from elsewhere can use temporary state. Neither path requires an installer script.
+
+Imagine two people using one installed game. Both get the release selected by the maintainer of that copy. Each chooses a private save directory and decides whether to allow network access. Changing one player's choices leaves the other player's environment alone.
+
+| Who decides | What persists | What happens at launch |
+| --- | --- | --- |
+| Maintainer of this installation | Gem selection, rollback reference and optional update channel | Resolve the selected release and check its identity |
+| Each account | Optional [profile](profiles.md) selection and protected policy | Bind only approved resources that are available now |
+| System composition | Available interface providers | Satisfy required imports or explain what is missing |
+
+A scope exists for one execution. An exported declaration can request resources. It cannot transfer a live handle or approve access on another machine.
+
+### When something changes
+
+- **Update** the selected release atomically. Existing sessions finish on their original code. New requirements need fresh authorization. Rolling back code leaves saves alone.
+- **Detach** the update source without touching code, profiles or grants.
+- **Copy** a gem into another root to create an independent installation. A matching filename cannot inherit private data, grants or an update binding.
+- **Move** a gem outside all application roots to remove integration. Keep the portable file and the user's profile. Deleting the gem also leaves the profile intact.
+- **Unplug** a volume and its installations become unavailable. Never substitute a same-named copy or create a blank replacement for an unavailable profile.
+
+The launcher can rebuild its list from available roots. Keep choices that a scan cannot recover with their respective owners. The proposed first implementation needs no separate scope file, mandatory installation record for a loose gem, or application-controlled setup hook.
+
+## Take a custom map with you
+
+Suppose you make a map for a game and replace a few textures. Unpack a copy of the gem, add the map and textures under the paths the game expects, then repack it. Copy that one file to another compatible machine and the map travels with the game. Your saves and personal settings stay behind. Keep the original if you want to verify the publisher’s release later.
+
+### Try a single-file gem
+
+Run these commands from quartz with the sibling framework and Depth checkouts. The archive proof builds the runner and checks the same gem on native quartz and Linux.
+
+```sh
+cargo run --offline -- archive
+work=$(mktemp -d)
+mkdir -p "$work/src/assets"
+cp target/proof/document.gem "$work/src/main"
+echo "hello from chert" > "$work/src/assets/message"
+runner=target/proof/runner
+"$runner" gem pack "$work/src" "$work/Example.gem"
+"$runner" gem contents "$work/Example.gem"
+"$runner" gem run compositions/document.plan "$work/Example.gem" --asset=message
+"$runner" gem unpack "$work/Example.gem" "$work/edit"
+```
+
+Edit the extracted files with ordinary tools. Pack the edited directory to a new file to keep both versions. Packing replaces an existing regular destination atomically. Unpacking requires a fresh directory. Use a trusted parent directory. Only names, directories and regular file bytes travel. Links and special files are rejected.
+
+Use a .chert destination for ordinary data. A .gem destination also requires a loadable main image or private module list. Listing never executes code. The plan and document grants stay outside the archive. The preview accepts unsigned local apps. Packing makes no publisher claim. Signed single-file releases support [repository updates](#who-can-publish-an-update).
+
+### Install a packed release
+
+Continue the example above. Choose an ordinary applications directory and keep your editable copy separate.
+
+```sh
+mkdir "$work/Applications"
+"$runner" gem install "$work/Applications" Example.gem "$work/Example.gem"
+echo "second edition" > "$work/edit/assets/message"
+"$runner" gem pack "$work/edit" "$work/Second.gem"
+"$runner" gem update "$work/Applications" Example.gem "$work/Second.gem"
+"$runner" gem rollback "$work/Applications" Example.gem --file
+```
+
+The visible file is the installed app. A hidden local rollback copy records the expected contents of both versions. Rollback refuses to replace a modified app. Copying the visible file leaves that history behind. Only the active file replacement is atomic. A failed update can displace older rollback history. Avoid concurrent edits during updates.
+
+For signed releases, append `--trust DIR` to each operation. Use `gem verify ROOT NAME.gem --file --trust DIR` to check a packed installation. Verified launch checks the expected publisher and application and executes the checked bytes. A new map outside the signed inventory fails verification. An update must preserve publisher and application and advance the release serial.
+
+The native `fs` commands take the image in place of ROOT and default to the Applications directory. The preview package manager caps inputs at 16 MiB on Linux. On native chert the active gem and rollback copy must fit on the volume together.
+
+The Linux CLI bridges the gap until desktops can offer Show Contents directly. No GNOME or KDE changes or mounts are required to run the example.
+
+## How a directory fits in one file
+
+Imagine saving a project folder as one file. Open it and you can list the folder or read a single drawing. Chert handles paths and bytes. If the folder also meets the quartz application contract, the launcher can run it as a gem. Renaming a project to `.gem` cannot supply a missing entry point or grant access to your files.
+
+The preview writes ASCII `QCHERT`, bytes 1 and 0, then an unsigned little-endian 64-bit payload length and one inline chert snapshot. Entries use sorted sibling names with parents first. Opening validates the length, record boundaries, unique paths and parent directories. Linux packing grows the header buffer as needed. The preview guest contents command reserves 128 KiB for headers. Linux streams packing and unpacking. Listing and local launch read the headers first, then launch reads only the executable, private modules and requested asset. Each file can occupy up to 4 GiB minus one byte. The Linux launch budget is still 768 MiB for selected inputs combined. An inline nested tree counts in full. [Mounted assets](launch.md#on-demand-assets) use range reads instead. Repository operations can have smaller limits. Small and large writable disks hold up to 1.75 MiB and 896 MiB respectively. [Inspect a gem on disk](launch.md#inspect-a-gem-on-disk) without loading the whole archive into launch memory. Incremental publication and direct desktop browsing remain future work.
+
+| Question | Chert | Gem loader |
+| --- | --- | --- |
+| What is inside? | Names, directories and file ranges | Entry point, private libraries, optional icon and other assets |
+| Is it valid? | Check paths, bounds and directory structure | Check the manifest, executable and declared interfaces |
+| Who can use it? | A caller holding a directory capability | Launch policy decides which requested capabilities to grant |
+
+### Opening a directory inside a file
+
+Suppose you receive a directory grant called `assets`. It contains a file called `maps.chert`. You can copy the whole file or open its current contents as a directory. The proposed operations look like this in pseudocode.
+
+```text
+file = open(assets, "maps.chert")
+maps = open_directory(file)
+level = open(maps, "training.map")
+```
+
+The path `maps.chert/training.map` does not cross the archive boundary automatically. If a second archive appears inside `maps`, repeat the same operation. Listing a directory never opens the archives it contains.
+
+Nested archive views are read-only in this design. To change a nested archive, prepare a new copy and replace the whole entry through a writable parent. Ordinary folders inside the outer archive need no such step. It keeps the selected revision alive even if you close the original file or another writer publishes a change. Reopen the updated file to see the new revision. If you give another application only `maps`, it can read the current entries without receiving the enclosing gem or the raw archive history.
+
+### Who answers a query?
+
+In the proposed design the resource provider answers for the interfaces it supplies directly. The composition can add an adapter, a small provider that uses one interface to offer another. For example, a file manager can use chert to view a file as a directory. The gem reader can then inspect that directory as an application. A backup tool can copy the same file without either adapter.
+
+Asking for an application description never launches code. The launcher must obtain execution authority separately. A directory grant can expose selected contents while withholding the original file and its history.
+
+### Planned incremental edits
+
+Today packing writes a complete snapshot. The following design applies to future incremental editing. A writer appends new bytes and a new index that still points to unchanged files. It flushes both before publishing the new root. Existing readers finish against their original index. A new open selects the newest valid committed root. This follows the recovery pattern in chert's volume store.
+
+**An append-only archive can retain removed files.** A direct copy includes old bytes. Export a compact copy to share only the current directory. Compaction requires space for a fresh copy. It does not restore publisher trust after an edit.
+
 ## Can a self-contained gem use dynamic linking?
 
 **Self-contained describes what travels with an application. Static or dynamic linking describes how its parts fit together.**
@@ -14,7 +138,240 @@ The design lets developers choose either approach. A gem carries its private dep
 
 A replacement must match the ABI the game expects. It runs with the game's access, so treat a mod as executable code. An edited library no longer matches the hash in the publisher's signed manifest. Keep the signed original for verification and rollback.
 
-**Preview status.** The current loader relocates a single executable image. Loading private shared libraries from a gem is a design goal.
+### Try a private library
+
+The x86-64 preview runs a small freestanding C program with a Rust startup module and one private C library. From the quartz checkout with the Linux framework alongside it, use a new destination directory.
+
+```sh
+cargo run --offline -- c Hello.gem tests/c/main.c tests/c/greeting.c
+printf 'out console\n' > hello.plan
+target/proof/runner gem run hello.plan Hello.gem
+```
+
+The program prints `Hello from C`. Each C source becomes a separate position-independent module. The first defines `int main(void)`. The second defines `greeting` and a writable counter called `calls`. The runtime supplies `puts` and `strlen`. It writes to a terminal binding called `out`. The builder uses the host C compiler and GNU binutils. This is a local development gem. Distribution through a signed repository still requires a complete release inventory.
+
+Run `cargo run --offline -- demo` to generate an alternative library, then replace just the second module in your local copy.
+
+```sh
+cp target/proof/greeting-v2.qmod Hello.gem/assets/lib/module-1
+target/proof/runner gem run hello.plan Hello.gem
+```
+
+The next launch prints `Replacement library`. The app module and runtime stay unchanged. Each launch reads its own snapshot. An already running instance keeps the code it started with.
+
+The [executable format](launch.md#executable-format) documents the supported relocations. C programs that depend on a full libc, POSIX or Linux shared objects still need additional runtime support.
+
+### External builds and the C runtime
+
+The C builder also accepts an x86-64 PIC relocatable object with an `.o` extension. Compile with the quartz C and POSIX headers, `-ffreestanding -fPIC -fno-plt -fno-stack-protector` and no host libc. Use `ld -r` to combine several objects before packaging. Place a matching `.imports` file beside the first input. The existing linker checks and per-gem library rules still apply.
+
+C programs can request three clock roles independently. All use the `clock 1 read` interface.
+
+| Role and plan | C operation | Meaning |
+| --- | --- | --- |
+| `time monotonic` | clock_gettime | Milliseconds since guest boot or Linux worker start |
+| `cpu process-time` | clock | Per-worker CPU time in milliseconds, sampled in 10 ms ticks on native quartz |
+| `wall epoch 951782400` | time | Unix seconds at the monotonic origin plus elapsed time |
+
+The epoch above is a test value. The launcher supplies the origin. No clock is inferred from an application manifest. Missing clock roles yield an error. The preview formats calendar times in UTC for 1970–9999. The shared result of ctime is overwritten on the next call.
+
+A writable directory grant permits rename within that grant or remove of one entry. A launch can stage multiple sequential file writes or one directory mutation. Cross-grant moves and overwriting another entry fail. Streams are unbuffered. fflush does not commit a draft. Use fclose and a successful exit for publication. A C longjmp must target a live setjmp in the same C thread and must never cross a Rust frame.
+
+### What gets linked into a C gem?
+
+The builder collects unresolved symbols from the application and each private
+module. The linker keeps the runtime functions those symbols require and
+their dependencies. The result travels in `assets/lib/start`. The host
+doesn't need a matching libc. An updated private module can use the exports
+already in the gem. Adding a new runtime import requires rebuilding the
+runtime with the new module present.
+
+The demo prints the size of each startup module, including its imports.
+These are example x86-64 builds. Toolchain versions can change the numbers.
+
+| Workload | Startup module |
+| --- | ---: |
+| Hello and a private library using `puts` | 675 bytes |
+| C11 workers and synchronization using `puts` | 3,244 bytes |
+| Nested pthreads using `printf` | 29,436 bytes |
+| Math and decimal conversions | 69,288 bytes |
+
+The complete bundle also includes the application's modules, its manifest,
+and license notices. A call to `printf` brings in decimal formatting because
+the format string can change at runtime. Use `puts` for plain lines.
+
+### C programs and their grants
+
+The builder looks for an imports file beside the first source. For example,
+[the runtime test](../../tests/c/runtime.c) uses [runtime.imports](../../tests/c/runtime.imports).
+Without that file the builder requests only the writable terminal named `out`.
+
+```sh
+cargo run --offline -- c Runtime.gem tests/c/runtime.c
+cargo run --offline -- demo
+```
+
+The demo packs the same program for both hosts. Its launch plan binds `input`
+to document 1, `save` to a replacement draft and `time` to the monotonic clock.
+The program reads 5,000 bytes, changes the first five and saves the result.
+A second application reads the published document. When the writer exits
+with an error after closing the file, the reader still sees the original.
+
+| C interface | What the program gets |
+| --- | --- |
+| `malloc`, `calloc`, `realloc`, `free` | A shared process heap that grows by pages up to the guest limit of 256 MiB. Blocks have 16-byte alignment. Zero-size allocation returns null. |
+| [string.h](../../userspace/c/string.h) | Byte operations, overlapping moves and NUL-terminated string operations. |
+| `fopen`, `fread`, `fwrite`, `feof`, `ferror`, `fclose` | One cursor per direct document grant per launch. Open a local role such as `input` with `r` or `rb`, or a replacement role with `w` or `wb`. Closing a successful writer seals the draft. |
+| `clock_gettime(CLOCK_MONOTONIC, &ts)` | Elapsed time from the `time` binding, with millisecond units converted to seconds and nanoseconds. Returns −1 without a grant. |
+
+### File descriptors
+
+Files and datagram sockets share a process-local descriptor namespace. Use `open` with `O_RDONLY` for reading or `O_WRONLY | O_CREAT | O_TRUNC` for a staged replacement. Unsupported modes, including append and read/write, fail before the file changes. File duplicates share a cursor. The last close seals a successful replacement and normal process exit publishes it.
+
+Use `stat` and `access` for paths under a granted directory. The mode describes the type and available directory rights. Quartz has no ambient working directory. See the [scoped file tests](../../tests/c/assets.c).
+
+### Creating a directory
+
+With a writable directory bound as `saves`, use `mkdir("saves/new", 0700)`.
+Chert checks the directory grant and has no UNIX mode bits. A successful call
+stages one directory change for publication on successful exit. A later launch
+can open it with `opendir`. See the [four-launch example](../../tests/c/edit.c).
+
+### Process-local sockets
+
+A C application can send UDP datagrams between its own threads using IPv4
+`127.0.0.1` or IPv6 `::1`. Each process has a private loopback interface,
+even when two copies of a gem use the same port. Binding a wildcard address
+keeps that boundary. External destinations fail with `ENETUNREACH`.
+The adapter has no Tide grant, host network access, TCP, broadcast delivery
+or multicast membership. Name resolution accepts numeric addresses and
+`localhost`.
+
+Use `socket`, `bind`, `getsockname`, `sendto`, `recvfrom` and `close`.
+A connected UDP socket also supports `send` and `recv`. The descriptor set
+covers 0 through 1023, with socket allocation starting at 3. Each receive
+queue holds up to 256 KiB including packet headers. A full queue returns
+`EAGAIN`. Reads consume one datagram even when the buffer truncates it.
+Use `ioctl(fd, FIONBIO, &on)` for nonblocking reads. Each thread has its own
+`errno`. Blocking reads and `select` yield cooperatively. A positive timeout
+requires a `time` clock binding. A zero timeout polls immediately.
+
+The [socket example](../../tests/c/socket.c) exercises both address families
+and thread handoff. C calendar functions use UTC. The host environment stays
+private, and `umask` records a process preference without changing grants.
+Diagnostics through `stderr` share the application's `out` console.
+
+### Threads share a scope
+
+A process owns the memory and the grants. Its threads share both. For example,
+a rendering worker can read the same frame as the main thread. To give a
+worker fewer permissions, launch a child process and delegate specific grants.
+
+Quartz currently schedules C threads **cooperatively**. One thread runs
+until it yields, waits for another thread or finishes. A long computation
+must call `thrd_yield()` periodically. Blocking host I/O can stall the whole
+process. Threads in one process cannot run on separate cores yet.
+
+```c
+#include <threads.h>
+
+static int render(void *data) {
+    int *pixels = data;
+    *pixels *= 2;
+    return 0;
+}
+
+int main(void) {
+    int pixels = 320;
+    thrd_t worker;
+    if (thrd_create(&worker, render, &pixels) != thrd_success) return 1;
+    int result;
+    if (thrd_join(worker, &result) != thrd_success) return 2;
+    return result || pixels != 640;
+}
+```
+
+- [The C11 example](../../tests/c/threads.c) exercises plain and recursive
+  mutexes, condition waits, signal, broadcast and `call_once`. Check the
+  condition in a loop while holding the mutex. Waiting releases the mutex
+  and reacquires it before returning.
+- [The pthread example](../../tests/c/pthread.c) uses the same scheduler
+  through [a POSIX adapter](../../userspace/posix/pthread.h). It supports
+  default attributes and pointer results. Timed waits, cancellation and
+  compiler-managed thread-local storage are outside this subset.
+- Each worker uses a 64 KiB stack from the guest heap. There is no separate
+  guard page per worker. Join once to consume a result and reclaim storage,
+  or detach to reclaim it automatically after exit. Creation reports
+  exhaustion. Returning from `main` ends the process. If all remaining
+  threads are parked, the runtime ends the process with status 24.
+
+Run `cargo run --offline -- demo` to exercise both APIs on native quartz
+and, with the framework checkout present, on Linux.
+
+### Read a game asset from C
+
+Suppose your gem imports `assets directory 1 read required`. The plan
+`assets view game` gives it the contents of the chert directory `game`.
+The program sees the local name `assets`. A different plan can give it
+another directory without changing the program.
+
+```c
+FILE *f = fopen("assets/maps/config", "rb");
+if (!f) return 1;
+char name[32];
+int score;
+int ok = fseek(f, -12, SEEK_END) == 0 &&
+         fscanf(f, "%31s %d", name, &score) == 2;
+if (fclose(f) || !ok) return 2;
+printf("%s %d\n", name, score);
+```
+
+The [asset test](../../tests/c/assets.c) reads a 522-byte file whose last
+12 bytes begin two bytes before a sector boundary. The reader moves its
+cursor inside the snapshot. It never needs a second copy of the file.
+
+- Use `opendir`, `readdir` and `closedir` from `dirent.h` to discover files.
+  Copy an entry before reading the next one. Close derived files and
+  directories to free their handle slots. Absolute paths and `..` are rejected.
+- Use `fseek`, `ftell`, `rewind`, `fgetc` and `fgets` on readable snapshots.
+  Offsets must stay between zero and EOF. A failed seek preserves position.
+  Writers append to a new draft. They support `ftell` and sequential writes.
+  Creating or replacing a file requires an editable directory grant.
+- Output supports `printf`, `fprintf`, `snprintf` and `vsnprintf`. Use
+  `sscanf` or `fscanf` for input. Common conversions are `%s`, `%c`, `%d`,
+  `%u`, `%x`, `%X` and `%%`. Bound string input with a field width that
+  leaves room for the terminating zero. Numeric widths, zero-padded output
+  and integer lengths `l` and `z` are supported. Positional arguments and full libc compatibility remain outside this subset.
+  The C adapter handles variadic arguments. Rust parses the format and moves bytes.
+
+### Numbers in a C gem
+
+The [math test](../../tests/c/math.c) converts a 30-degree angle into a
+direction, checks the vector length and recovers the angle with `atan2`.
+Run it with `cargo run --offline -- demo`. Both hosts should print the
+same line when launched directly with the math plan.
+
+```sh
+target/proof/runner target/proof/math.plan target/proof/math.gem
+# yaw 30: 0.866 0.500
+```
+
+Include [math.h](../../userspace/c/math.h) for single and double precision
+trigonometry, powers, logarithms, rounding and vector lengths. Angles are
+in radians. The gem carries Rust libm 0.2.16, built with the x86-64 C calling
+convention. The builder copies [its license](../../userspace/c/libm-LICENSE.txt)
+into the gem's assets. Keep this notice with redistributed builds.
+
+- `printf` and its variants support `%f`, `%e`, `%g` and uppercase forms.
+  Precision defaults to six. Use `%.3f` or `%.*f` to choose precision up
+  to 64. Unsupported conversions and excessive precision return −1.
+- Use `%f` to scan into a `float` and `%lf` for a `double`. The scanner
+  handles decimal tokens up to 384 bytes. `strtof` and `strtod` return the
+  end of the numeric prefix through their second argument. For example,
+  parsing `"320.5fps"` leaves the pointer at `"fps"`.
+- The runtime uses a decimal point. Hexadecimal floats, long double,
+  locale-specific formatting and math error reporting through `errno` are
+  outside this subset.
 
 ## Who can publish an update?
 
@@ -29,15 +386,35 @@ repository:local namespaces="catalog@quartz-os.org" ssh-ed25519 REPOSITORY_BASE6
 
 Use different keys and explicit names. Add revoked public keys to an optional file named `revoked` alongside `signers`. Pass the policy each time. The demo generates a disposable pair of signing identities and writes its own sample policy next to the repository. Never reuse those keys for real releases.
 
+### What travels with a gem?
+
+Installing from a repository assembles one uncompressed gem from the verified inventory. A source repository also requires a matching local rebuild. Both use the same signed publisher and catalog checks.
+
+| Action | Application file | Local state |
+| --- | --- | --- |
+| Attach | Check the installed release against the channel, leave bytes unchanged | Record the repository identity, channel and kind |
+| Sync | Verify and replace with a newer release if available | Save one rollback copy |
+| Pin | Leave unchanged | Refuse sync until unpinned |
+| Roll back | Recover the previous file | Pin a tracked release |
+| Detach | Leave unchanged, even offline | Forget the repository |
+| Export | Copy checked bytes into a new file | Leave subscription and history behind |
+
+The hidden `.track-NAME.gem` record applies only to the matching file digest at that location. Repacking a local map changes that digest. Sync then treats the file as detached. A publisher signature covering the original files cannot authenticate a new map. Keep a separate copy for mods. Deleting or moving a gem can leave local history behind.
+
+The active gem is published before the tracking record. An interruption between them leaves a runnable, detached gem. Reattach the checked release to resume updates. Keep one writer per installation. A sync refuses changes to declared imports, repository identity or repository kind.
+
+Run `cargo run --offline -- repository` with the framework checkout to test a modded copy, offline detachment, reattachment, source builds and mirrors.
+
 ## Try it on chert
 
-Run from quartz with fresh paths. The example creates two versions of the same document viewer. Their sample text and documentation differ. Each includes its executable, source, imports, linker script and a copy of the Rust ABI definitions.
+Run from quartz with fresh paths and the sibling framework checkout for the packing command. The example creates two versions of the same document viewer. Their sample text and documentation differ. Each includes its executable, source, imports, linker script and a copy of the Rust ABI definitions.
 
 ```text
 cargo run --offline -- fs example sample-repo
 cargo run --offline -- fs init gems.img
 cargo run --offline -- fs mkdir gems.img Applications
-cargo run --offline -- fs install gems.img Book.gem 1 sample-repo/quartz/document/1 --trust sample-repo.trust
+target/proof/runner gem pack sample-repo/quartz/document/1 First.gem
+cargo run --offline -- fs install gems.img Book.gem First.gem --trust sample-repo.trust
 cargo run --offline -- fs run-verified gems.img Applications/Book.gem compositions/document.plan quartz/document sample-repo.trust --asset=sample.txt
 cargo run --offline -- fs attach gems.img Book.gem sample-repo stable --trust sample-repo.trust
 cargo run --offline -- fs verify gems.img Book.gem --trust sample-repo.trust
@@ -57,7 +434,7 @@ The preview tool drives chert through a scoped guest in QEMU. Add `--linux` imme
 With the sibling framework checkout, the build also creates a runner. Create an empty Applications folder first. The commands below use the same repository as above.
 
 ```text
-target/proof/runner gem install Applications Book.gem 1 sample-repo/quartz/document/1 --trust sample-repo.trust
+target/proof/runner gem install Applications Book.gem First.gem --trust sample-repo.trust
 target/proof/runner gem attach Applications Book.gem sample-repo stable --trust sample-repo.trust
 target/proof/runner gem sync Applications Book.gem sample-repo --trust sample-repo.trust
 target/proof/runner gem run-verified compositions/document.plan Applications/Book.gem quartz/document sample-repo.trust --asset=sample.txt
@@ -66,7 +443,7 @@ target/proof/runner gem export Applications Book.gem Portable.gem --trust sample
 target/proof/runner gem run-verified compositions/document.plan Portable.gem quartz/document sample-repo.trust --asset=sample.txt
 ```
 
-An export copies the active release to a new folder. It excludes the subscription and inactive versions. To install the copy, give the install command its version and folder. Moving the entire managed directory instead preserves the selection and history. A missing repository never detaches an app.
+An export copies the signed gem to a new file. Older managed directories remain compatible and export as directories. A missing repository never detaches an app.
 
 Use `verify` to inspect the signed identity and manifest digest. Use `run-verified` with the expected publisher and app ID to launch a checked snapshot. Ordinary `run` deliberately accepts local edits. A signature grants no document access. Keep your launch plan outside the bundle.
 
@@ -195,7 +572,7 @@ target/proof/runner gem verify Applications Book.gem --trust src.trust
 target/proof/runner gem sync Applications Book.gem src --trust src.trust
 ```
 
-Here `src` is a directory, `local/stable` names the expected repository and channel, and `quartz/document` names the expected publisher and app. Both examples install release 2. The resulting folder contains a complete signed gem. You can export it or detach it offline.
+Here `src` is a directory, `local/stable` names the expected repository and channel, and `quartz/document` names the expected publisher and app. Both examples install release 2. The result is a complete signed gem file. You can export it or detach it offline.
 
 The signed catalog header is `source 2 local GENERATION ISSUED EXPIRES` for source and `repo 2 local GENERATION ISSUED EXPIRES` for binary distribution. Both use the same rows and release manifests. To publish source, sign the inventory of a complete reference build, leave the `main` row in the manifest and omit the executable from the repository. The source installer ignores any supplied executable. An attachment remembers the repository type. Changing it requires an explicit attach.
 
@@ -252,7 +629,7 @@ ssh-keygen -Y sign -n release@quartz-os.org -f /path/to/publisher-key Portable.g
 
 This example assumes a new release without an existing manifest. Arguments after the folder are publisher, application ID, version label and increasing numeric serial. The first line in the manifest is `gem 1 quartz document 3 3`. Each remaining line contains a SHA-256 digest, one space and a relative UTF-8 path. Entries are sorted by path. The generator prints the digest of the completed manifest. Only listed files are installed. A complete bundle cannot be replaced with a bare executable. The earlier single-file demo still works separately.
 
-The preview accepts up to 512 files, a 64 KiB manifest and 16 MiB of total content. The executable has a separate image limit. A chert test volume is much smaller, with 128 KiB of payload and 8 KiB of metadata shared by all releases. Leave room for the old copy. Installation checks file integrity. Rebuilding is a separate, explicit operation.
+The preview accepts up to 512 files, a 64 KiB manifest and 16 MiB of total content. The executable has a separate image limit. The default small test volume is much smaller, with 1.75 MiB of payload and 8 KiB of metadata shared by all releases. Leave room for the old copy. Installation checks file integrity. Rebuilding is a separate, explicit operation.
 
 ## Publish and audit a repository
 
@@ -324,3 +701,31 @@ The repository ID and channel live in the same atomic `current` record as the re
 | `export` with a new directory | Copy a verified release without subscription state |
 
 If a listed file was edited locally, verification stops. You can still detach and run the local copy. Keep edits separately before restoring a publisher release. See [publication and recovery](launch.md#managed-releases) for the failure model.
+
+## Portable graphics
+
+A C gem can use the same fixed-function graphics code on native quartz and the Linux framework. Grant a duplex display named `screen`. Query its dimensions with `quartz_mode`, then call `quartz_gl_open(width, height)` from `quartz_gl.h`. Zero means success. A missing display, mismatched dimensions, insufficient memory or an already open context returns -1.
+
+Issue GL calls from one thread. Call `quartz_gl_present()` to display a frame and check for a nonzero result. Close with `quartz_gl_close()`. The software renderer uses 13 bytes per pixel plus texture storage. An accelerated display can accept QG1 draws through the same interface. Check `glGetString(GL_RENDERER)` for the selected renderer.
+
+Upload textures starting with level zero. Each successive mip level halves both dimensions, rounding down to at least one texel. Choose the minification filter with `GL_TEXTURE_MIN_FILTER`. The application supplies the mip images. Software rendering estimates the level per primitive.
+
+`quartz_gl_gamma` takes three 256-byte channel tables. Gamma affects presentation only. `glReadPixels` reads the original surface with a lower-left origin and four-byte row alignment by default. Supported results are unsigned-byte RGB, BGR, RGBA, BGRA or stencil, and floating-point depth. Use `glPixelStorei` to set `GL_PACK_ALIGNMENT` for reads or `GL_UNPACK_ALIGNMENT` for texture uploads to 1, 2, 4 or 8 bytes. The accelerated provider synchronizes outstanding draws before a snapshot. Group reads together to avoid repeated transfers.
+
+### Clipping a view
+
+Use `glClipPlane` to keep geometry on one side of a plane. For example, a mirror can exclude geometry behind it. A vertex stays visible when its eye-space coordinates satisfy `ax + by + cz + dw >= 0`. Quartz transforms the supplied equation using the model-view matrix in effect when you define the plane. Later matrix changes leave the stored equation alone.
+
+```c
+const double plane[4] = {1, 0, 0, 0};
+glClipPlane(GL_CLIP_PLANE0, plane);
+glEnable(GL_CLIP_PLANE0);
+draw_scene();
+glDisable(GL_CLIP_PLANE0);
+```
+
+Define and enable planes outside `glBegin` and `glEnd`. Query `GL_MAX_CLIP_PLANES` for the limit (currently six), `glGetClipPlane` for the stored equation and `glIsEnabled` for its state. Software and accelerated sessions share the clipping code. New edge vertices interpolate color and texture coordinates. Flat shading preserves the primitive’s selected color.
+
+This is a fixed-function subset for older 3D applications. It has one synchronous context per process and a shared front/back surface. See [display providers and limits](launch.md) for host requirements.
+
+See [Application profiles](profiles.md) for the proposed lifetime of settings, saves and grants.

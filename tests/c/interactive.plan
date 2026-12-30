@@ -1,0 +1,5 @@
+screen video 640x480 interactive
+controls events capture
+sound playback
+time monotonic
+out console

@@ -1,0 +1,5 @@
+worker program 1 execute optional
+space shared 1 edit optional
+view shared 1 read optional
+out terminal 1 write optional
+early document 1 read optional

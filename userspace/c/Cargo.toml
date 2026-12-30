@@ -1,0 +1,20 @@
+[package]
+name = "quartz-crt"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "start.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+libquartz = { path = "../../contracts/libquartz" }
+libm = "=0.2.16"
+miniz_oxide = { version = "=0.8.9", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+lto = true

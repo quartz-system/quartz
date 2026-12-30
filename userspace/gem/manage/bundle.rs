@@ -14,6 +14,15 @@ pub struct Bundle {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
+pub(super) fn executable(files: &BTreeMap<String, Vec<u8>>) -> io::Result<Vec<u8>> {
+    super::linked(&files["main"], |key| {
+        files
+            .get(&format!("assets/{key}"))
+            .cloned()
+            .ok_or(invalid("unlisted private module"))
+    })
+}
+
 fn valid(path: &str) -> bool {
     if let Some(key) = path.strip_prefix("assets/") {
         return name::asset(key);
@@ -232,7 +241,7 @@ impl Bundle {
                 "missing main, LICENSE or docs/index.md",
             )?;
         }
-        let imports = Image::parse(&files["main"])
+        let imports = Image::parse(&self::executable(&files)?)
             .map_err(|_| invalid("invalid release executable"))?
             .imports()
             .to_owned();

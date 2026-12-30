@@ -20,7 +20,15 @@ middle:
     .quad leaves + 7
     .zero 16
     .quad pci + 3
-    .zero 4064
+    .quad ram + 3
+    .zero 4056
+.global ram
+ram:
+    .set page, 0x8000000000000083
+    .rept 512
+    .quad page
+    .set page, page + 0x200000
+    .endr
 # Q35 PCI aperture, uncached and supervisor-only during system calls.
 .global pci
 pci:

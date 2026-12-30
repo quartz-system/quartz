@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+mod panic;
+
 // One executable can be the producer, a forwarding stage, or the consumer.
 use libquartz::{DENIED, END, GONE, Launch};
 
@@ -36,12 +38,5 @@ pub extern "C" fn start(env: &Launch) -> ! {
             }
             rest = &rest[sent as usize..];
         }
-    }
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
     }
 }

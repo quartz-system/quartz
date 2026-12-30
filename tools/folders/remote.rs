@@ -1,10 +1,10 @@
 //! Two loopback mirrors, each with a different broken part of the same release.
 use super::packages;
+use crate::fixture;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    process::Command,
 };
 
 pub fn verify() {
@@ -48,33 +48,24 @@ pub fn verify() {
     let apps = dir.0.join("apps");
     fs::create_dir(&apps).unwrap();
     let install = |name: &str, mode: &str| {
-        Command::new(fs::canonicalize("runner").unwrap())
-            .current_dir(&dir.0)
-            .args([
-                "gem",
-                "install-from",
-                "apps",
-                name,
-                &primary,
-                "local/stable",
-                "quartz/document",
-                "--mirror",
-                &mirror,
-                mode,
-                "cache",
-                "--trust",
-                "repo.trust",
-            ])
-            .output()
-            .unwrap()
+        let package = [
+            "install-from",
+            "apps",
+            name,
+            &primary,
+            "local/stable",
+            "quartz/document",
+        ];
+        let options = ["--mirror", &mirror, mode, "cache", "--trust", "repo.trust"];
+        crate::bundles::gem_at(&dir.0, &[package, options].concat())
     };
     let result = install("A.gem", "--cache");
     assert!(result.status.success(), "{result:?}");
-    let bytes = fs::read(apps.join("A.gem/2/main")).unwrap();
+    let bytes = packages::packed_main(&apps.join("A.gem"));
     assert_eq!(bytes, fs::read("document.gem").unwrap());
     assert!(install("B.gem", "--cache").status.success());
     let cached = dir.0.join("cache").join(packages::hash(&bytes));
-    fs::write(&cached, "bad").unwrap();
+    fixture(&cached, "bad");
     assert!(!install("C.gem", "--offline").status.success());
     assert!(!apps.join("C.gem").exists());
     assert!(install("C.gem", "--cache").status.success());
@@ -82,7 +73,7 @@ pub fn verify() {
     assert_eq!(server.join().unwrap(), 4);
     assert!(!install("D.gem", "--cache").status.success());
     assert!(install("D.gem", "--offline").status.success());
-    fs::write(dir.0.join("repo.trust/signers"), "").unwrap();
+    fixture(dir.0.join("repo.trust/signers"), "");
     assert!(!install("E.gem", "--offline").status.success());
     println!("PASS remote catalog, split mirrors, cache reuse and repair, offline trust checks");
 }

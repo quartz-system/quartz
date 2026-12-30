@@ -1,0 +1,2 @@
+screen display 1 duplex required
+out terminal 1 write required

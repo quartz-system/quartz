@@ -2,6 +2,104 @@
 
 A gem names the resources it needs. The host chooses what each name means. The program can use the resulting handles without knowing a filesystem path.
 
+See the [architecture freeze](../architecture.md) for the target contracts and upgrade rules.
+
+## What every composition shares
+
+An application can start with an empty scope. Imagine a small program that calculates a result in its own memory and exits with a status. It needs no console, files, network or desktop. The host still has to start it, enforce its boundaries and collect its result.
+
+A terminal application might require output and accept a document when available. A host without terminal output can still be a quartz host. It cannot satisfy that particular application.
+
+| Question | Who decides? |
+| --- | --- |
+| What does a document read mean? | The document interface and its revision |
+| Is there a document provider here? | The system composition |
+| Must this program receive a document? | The program's import declaration |
+| Which document may it read? | The authorized binding for this launch |
+
+Interface families group related contracts for readers. Each grant still names a specific interface and its rights. Giving an application a document does not give it the surrounding directory.
+
+## What does a profile guarantee?
+
+A profile tells developers which interfaces a host supports together. The application still lists each role it uses. For example, the assets test declares these imports.
+
+```text
+assets directory 1 read required
+out terminal 1 write required
+saves directory 1 edit optional
+```
+
+A small host with a readable directory and terminal output can run this test even if it has no desktop. A desktop host may support writable directories while the owner chooses to withhold a saves folder. The test can still run. If the owner withholds the assets directory, launch fails before entry.
+
+Profile editions are proposed compatibility targets. A conformance test should run the same compiled program on each host, check the results and exercise missing or denied grants. Passing a single example only verifies the behavior it covers.
+
+## What is a reference composition?
+
+A profile describes the behavior you can rely on. A reference composition shows one way to provide it. Consider a gem that opens a window. The desktop can change its decorations, shortcuts and workspace layout while the gem keeps using the same window interface.
+
+| Planned Desktop 1 reference | What it should demonstrate |
+| --- | --- |
+| Native quartz with Opal | The application contract works on the native system. |
+| Quartz framework on Linux | The same binary works on a supported Linux host with its existing desktop. |
+| Quartz on Fedora | The installer supplies the framework alongside KDE Plasma by default. Host upgrades and desktop changes preserve installed gems and user data. |
+
+Fedora uses the Linux implementation. Run the shared application tests on the installed image, then test installation and upgrades separately. A change of desktop needs another check of the affected interfaces. It does not create a new profile.
+
+These are targets. The current native and Linux previews run shared test gems. Full Desktop 1 conformance and the Fedora installer remain unverified.
+
+## Which system am I looking at?
+
+Suppose you boot generation A and install B for the next boot. Until you restart, the running system should still show A’s declaration, build record, source and documentation. After a rollback, those records should follow the selected system again.
+
+| Question | Where to look |
+| --- | --- |
+| What did the author choose? | The composition declaration |
+| Which sources, providers, tools and options did the build select? | The resolved build record |
+| Which files did that build produce? | The release manifest |
+| Which services are available to me now? | The current scope and authorized live queries |
+
+The proposed design gives inspection tools a read-only directory for the running generation. Reading a declaration never evaluates it. An offline copy explains the build even if a service has stopped. It cannot tell you whether that service is running now.
+
+## How a system generation travels
+
+The design uses one uncompressed chert directory format for applications and systems. Opening either directory for inspection runs no code.
+
+| Question | Gem | Native system generation |
+| --- | --- | --- |
+| What starts? | One application with granted resources | A matched kernel and resolved system plan |
+| Who chooses it? | The caller under launch policy | The machine owner under boot policy |
+| What changes on update? | The selected application copy | The candidate for the next boot |
+
+A generation includes the declaration, resolved build record, boot inputs, providers, source and matching qdoc. User documents, installed app choices, permissions and the next-boot selection remain outside it. A bundled gem can supply an initial application without owning the user’s installed copy.
+
+For example, changing the default desktop produces a new candidate. You can inspect it while the old desktop is running. If the new session cannot start, the machine should return to the previous kernel and generation together. Any documents saved during the trial stay on the user volume.
+
+The QEMU preview currently starts a Multiboot kernel and separate modules. The generation format and trial boot procedure are design targets.
+
+## What survives composition?
+
+A provider supplies an interface. Its composition describes what it needs and what it supplies. Once those choices are made, the implementation only needs to keep the information it uses.
+
+| Provider | What remains at runtime |
+| --- | --- |
+| Console output | An authorized binding and the host's output function |
+| Open document | A reference to the bytes and a read position |
+| Stream | A shared buffer, positions and the state of both ends |
+
+For example, a program can open the same document twice. Each open needs its own position. Both can share the same bytes. Neither needs a copy of the plan that selected the document. The resource owner checks the handle when the program reads.
+
+## What must stay compatible?
+
+Imagine replacing the storage driver while keeping the same gem and its saved documents. Three different things have to work.
+
+| What stays in place? | What must still work? |
+| --- | --- |
+| The compiled gem | The host must supply the launch layout and document operations the binary expects. |
+| The saved documents | Chert must read the existing volume format or provide a migration path. |
+| The chert source code | A replacement storage backend can implement the same Rust `Disk` trait and be compiled with chert. |
+
+The gem can depend on how a read behaves, including what happens when access is denied. It has no reason to depend on the size of a disk cache. Changing that cache requires no application interface revision.
+
 ## One application
 
 [document.gem's imports](../../tests/gems/document.imports) describe two roles.
@@ -56,15 +154,28 @@ Each line maps a child role to a parent handle. These numbers are local to this 
 | Regular input document | An independent cursor starting at the parent's current position |
 | Monotonic clock | A clock for the child's launch |
 | Uncaptured console | Permission to write to that console |
+| Program | Authority to launch that executable and explicitly delegate it again |
+| Shared region | Read access or the same edit access held by the parent |
+| Stream endpoint | Exclusive ownership of that end, including unread bytes |
 | Anything else | No delegation in this version |
 
-In particular, one-shot inputs, captured output, writable drafts, directories, streams, devices and program grants stay with the parent. A child cannot start grandchildren. The grant list fits in 255 bytes.
+Document, program, clock and console grants leave the parent's handle intact. Stream endpoints move. A successful spawn invalidates the parent's copy of each delegated endpoint. A rejected spawn leaves all endpoints in place. Each endpoint has a single owner, so two child roles cannot receive the same endpoint. One-shot inputs, captured output, writable drafts, directories and devices stay with the parent. The grant list fits in 255 bytes.
 
-A positive spawn result belongs to this parent alone. Each parent has one child slot. The slot stays occupied until a wait consumes its result, even when the child has already exited. A second spawn returns `FULL`. Waiting again on an old ID returns `GONE`. Wait uses the same numeric exit conventions as a session. A parent can handle a child's failure and keep running.
+### Process trees
 
-The session waits for unfinished children even if their parent exits or faults. An uncollected child result does not replace the parent's status. The existing host time limits still apply while running a family of processes.
+A row has up to four initial jobs and a shared pool of four additional slots for descendants. A parent may use all four or share them with siblings and grandchildren. When the pool is full, spawn returns `FULL`. A child can launch a program only if the parent explicitly passed a program grant.
 
-Run `cargo run --offline -- demo` to exercise [the parent](../../tests/gems/parent.rs) and [its child](../../tests/gems/memory.rs) on both hosts.
+- `spawn` returns a positive ID. Only the caller can use it. IDs remain unique for the row even after slot reuse.
+- `wait(id)` waits for the direct child and its descendants. It returns the direct child's numeric status and frees the branch's slots. An old ID or another parent's ID returns `GONE`.
+- `terminate(id)` stops the live members of that branch and closes their stream ends. It returns zero if it stopped anything. Call `wait` to collect the result. A stopped child reports `TERMINATED` (29). A child that had already finished keeps its original status.
+
+A parent's exit or fault closes its own endpoints. Its descendants can finish independently. The session waits for every remaining process before advancing to the next row. Uncollected child results do not change the parent's status.
+
+### Passing a stream
+
+The host can give a parent both ends of a link. Suppose handle 5 is a reader and handle 6 is a writer for a second link. The parent can start a relay with `env.spawn(relay, "in 5\nout 6")`. It can keep the other ends or pass them to another child. Drain the output before waiting if the child could fill the buffer.
+
+Run `cargo run --offline -- demo` to exercise [private child memory](../../tests/gems/parent.rs) and [a process tree](../../tests/gems/tree.rs). The second example sends 12 KiB through two 4 KiB links, terminates a branch and checks that the relay drains and exits normally.
 
 ## More than one application
 
@@ -101,7 +212,7 @@ QSESSION 1
 | 1, cat | 2, [producer](../../compositions/producer.plan) | Read document 3 and write link 1 |
 | 4, wc | 5, [consumer](../../compositions/consumer.plan) | Read link 1 and write the terminal |
 
-The host matches `out link 1` with `in link 1`. Each link needs one writer and one reader in different guests. A row can contain up to four guests and four links. The next row starts with fresh links once every guest in this one has stopped. If several fail, the first failure in declaration order wins.
+The host matches `out link 1` with `in link 1`. Each link needs one writer and one reader. A guest with a program grant can hold both ends for delegation. A row can start with four guests and four links. The next row starts with fresh links once every guest in this one has stopped. If several fail, the first failure in declaration order wins.
 
 A link holds 4096 bytes at a time. A full link puts the writer to sleep until the reader makes room. An empty link puts the reader to sleep until more data arrives or the writer exits. The reader drains any remaining bytes before seeing EOF. If the reader exits early, the writer gets `GONE`.
 
@@ -223,7 +334,7 @@ Use `Launch::read` on a directory handle to receive one immediate name per call.
 | Operation | Result |
 | --- | --- |
 | OPEN | Read handle for an existing file |
-| LIST | Read-only directory handle |
+| LIST | Read-only directory handle. An empty path opens a fresh listing of the grant itself. |
 | CREATE | Write handle for a new or replacement file. Call seal when finished. |
 | MKDIR | Stage an empty directory |
 | REMOVE | Stage removal of a file or empty directory |
@@ -234,9 +345,20 @@ A move takes two complete relative paths under the same editable handle. The wir
 
 REMOVE_TREE takes byte 7 and one relative path. It rejects a regular file or the scope root. Use REMOVE for individual files. Removing a tree releases its blocks for reuse after publication. It does not securely erase their bytes.
 
-On indexed volumes both operations publish one new directory index. A move preserves block references and the order of descendants. Renamed entries follow their destination parent. Computing the new revision checksum still reads the reachable data.
+On indexed volumes both operations publish one new directory index. A move preserves block references and the order of descendants. Renamed entries follow their destination parent. Only legacy volumes reread all reachable data to compute a revision checksum.
 
-Initial bindings and opened handles share eight slots for the guest lifetime. Each row permits one editor and one mutation. Successful exit publishes a complete revision. Concurrent readers see the previous snapshot. A failed guest leaves the previous revision intact.
+Initial bindings and opened handles share eight slots. Send `RELEASE` (9) on
+a derived read handle to return its slot. Later opens may reuse its number.
+Initial grants and draft writers cannot be released this way.
+
+`Launch::seek(handle, offset, origin)` uses `SEEK` (8), a one-byte origin and
+a signed little-endian 64-bit offset. Origins 0, 1 and 2 count from the
+start, current cursor and end. Success returns the absolute byte position.
+A negative result leaves the cursor unchanged. Only ordinary readable
+documents and chert files support seeking. A child delegated a partially
+consumed document sees the remaining suffix as its entire snapshot.
+
+Each row permits one editor and one mutation. Successful exit publishes a complete revision. Concurrent readers see the previous snapshot. A failed guest leaves the previous revision intact.
 
 After building the preview, the Linux runner can mount a serialized tree from an ordinary file. An empty file represents an empty root. This example uses part 5 as both the initial snapshot and the host publication destination.
 
@@ -265,24 +387,48 @@ A hosted snapshot contains a sequence of records in parent-first order. Each has
 
 Mounted tree-v2 volumes stream document data through four 512-byte cache slots on both hosts. Mount checks the full reachable payload, so larger trees still take longer to verify. A writer buffers one partial sector and reuses unchanged blocks. Changed sectors can reach free space before the application exits. Only a sealed edit followed by successful completion can publish a new root. After a failure the old root still selects the previous data.
 
+### Large writable volumes
+
+Create a fresh sparse image with `cargo run --offline -- fs init-large storage.img`. The tree-v4 format keeps the two alternating indexes, 512-byte transfers and four-sector cache of tree-v2. Its indexed file records use kind 3 with a four-byte length. Each two-byte allocation number covers 512 sectors (256 KiB). Folders still use kind 1. Portable archives keep the ordinary inline format.
+
+There are 7,168 clusters after the 35 metadata sectors. Up to 3,584 clusters (896 MiB) can be live. The rest allow copy-on-write replacement. Each nonempty file consumes at least one cluster. Only sectors containing file data have to be written. A replacement allocates fresh clusters. A large image needs about 1.75 GiB of logical space and can grow to that physical size. After the payload, one checksum sector covers each group of 128 data sectors. Two interleaved index copies follow, starting with 128 KiB per revision. Growing the offline image by 1,024 bytes adds 512 bytes per revision without relocating existing pages. Allow memory for both the index and edit buffers. Keep backups before moving images between hosts.
+
+Mount checks the header, index CRC and allocation map. It can fall back to the other valid root. Publication flushes new sectors, checksums and index before committing the header. Neither operation scans file contents. Each uncached read checks the whole 512-byte sector against its CRC32. A mismatch fails the read without silently switching revisions. CRC detects accidental damage and provides no publisher authentication.
+
+Older tree images retain their original 8 KiB indexes and eager verification. To migrate, export the old profile and import it into a fresh image.
+
+The proof CLI accepts up to 64 MiB per large-volume write with a short VM timeout. For larger initial loads, pack a directory using `runner gem pack DIR tree.chert` and use `runner profile import tree.chert NEW.img`. This copies the ordinary directory into a fresh writable image without loading the whole tree into memory. See [profiles](profiles.md#try-a-profile).
+
 ### Chert tree volumes
 
-Run `cargo run --offline -- fs init projects.img` to create a 547-sector tree image. Both hosts use the same chert allocator and validation code. Native quartz issues requests through VirtIO. The Linux broker opens a regular image file with an exclusive advisory lock. Use one host at a time. On Linux use `runner --volume projects.img SESSION PART ...` with `directory disk` in the session, omitting the serialized snapshot part.
+Run `cargo run --offline -- fs init projects.img` to create a 7,203-sector tree image. Both hosts use the same chert allocator and validation code. Native quartz issues requests through VirtIO. The Linux broker opens a regular image file with an exclusive advisory lock. Use one host at a time. On Linux use `runner --volume projects.img SESSION PART ...` with `directory disk` in the session, omitting the serialized snapshot part.
 
 | 512-byte sectors | Purpose |
 | --- | --- |
 | 0 | Format marker |
 | 1 and 2 through 17 | Even revision header and index |
 | 18 and 19 through 34 | Odd revision header and index |
-| 35 through 546 | File data |
+| 35 through 7202 | File data |
 
-The index stores a checksum of the logical snapshot, followed by the record headers and paths. Each file has an ordered list of two-byte block numbers in place of inline contents. The index must fit in 8 KiB. A revision can use 256 of the 512 payload blocks, up to 128 KiB. Empty files take no blocks. Each nonempty file rounds up independently to the next 512 bytes.
+The index stores a checksum of the logical snapshot, followed by the record headers and paths. Each file has an ordered list of two-byte block numbers in place of inline contents. The index must fit in 8 KiB. A revision can use 3,584 of the 7,168 payload blocks, up to 1.75 MiB. Empty files take no blocks. Each nonempty file rounds up independently to the next 512 bytes.
 
 Chert marks every block in the current index as occupied. An unchanged sector at the same file path and offset keeps its number. Changed bytes go to free sectors. Half the pool stays available so even a full rewrite can finish without touching the mounted revision. Deleted blocks become reusable on the next edit. There is no separate free list to recover.
 
-Chert writes the payload and inactive index, flushes both, then writes and flushes the new header. Mount tries the newest header first. It checks the index checksum, block bounds and uniqueness, then reconstructs and validates the snapshot before returning it. Corruption permits fallback. A device read error stops the mount. The two revisions can share unchanged blocks, so corruption of a shared block can invalidate both. Keep backups separately.
+Chert writes the payload and inactive index, flushes both, then writes and flushes the new header. Mount tries the newest header first. It checks the index checksum, block bounds and uniqueness, then streams the payload through a checksum before returning the index. Corruption permits fallback. A device read error stops the mount. The two revisions can share unchanged blocks, so corruption of a shared block can invalidate both. Keep backups separately.
 
-The older 35-sector tree format remains readable with its inline storage limit. Run `cargo run --offline -- fs upgrade old.img new.img` to copy the latest valid tree into a fresh volume. The tool verifies the new tree before writing a new file. It leaves the source unchanged.
+The older 35-sector inline format remains readable. Upgrade a 547-sector indexed image before mounting it with the new launcher. Run `cargo run --offline -- fs upgrade old.img new.img` to copy the latest valid tree into a fresh volume. The tool verifies the new tree before writing a new file. It leaves the source unchanged.
+
+### Inspect a gem on disk
+
+Use a fresh image and a local packed file. The guest lists the contents under a read-only directory grant without executing the application.
+
+```sh
+cargo run --offline -- fs init apps.img
+cargo run --offline -- fs write apps.img Example.gem Example.gem
+cargo run --offline -- fs contents apps.img Example.gem
+```
+
+The directory scanner seeks past file bodies. Mount still verifies all allocated sectors. Inspection and single-app launch can handle archives larger than the launch buffer as long as the requested launch data fits. The CLI and package manager still buffer their inputs.
 
 ### Native disk storage
 
@@ -339,7 +485,29 @@ extern crate alloc;
 static HEAP: libquartz::Heap<2048> = libquartz::Heap::EMPTY;
 ```
 
-The heap uses the first contiguous run of free blocks that meets the requested alignment. Dropping a vector releases its blocks. Use `try_reserve_exact` to handle exhaustion. The heap, bookkeeping and alignment count toward the image limit. There is no automatic growth. See [the memory gem](../../tests/gems/memory.rs) for an example that reads a document directly into a vector.
+The heap uses the first contiguous run of free blocks that meets the requested alignment. Dropping a vector releases its blocks. Use `try_reserve_exact` to handle exhaustion. The heap, bookkeeping and alignment count toward the image limit. This allocator has a fixed capacity. See [the memory gem](../../tests/gems/memory.rs) for an example that reads a document directly into a vector.
+
+### Growing private memory
+
+`env.grow(n)` appends n zeroed 4 KiB pages and returns the first new address. Earlier addresses stay valid. The preview allows up to 65,536 pages (256 MiB) per process in addition to the image and stack. Zero pages returns `INVALID`. A request beyond capacity returns `FULL` and leaves the previous allocation intact. Pages are writable and non-executable. Ordinary reads and writes can use private pages as buffers.
+
+For a Rust app with large buffers, choose the page allocator and initialize it at entry before allocating.
+
+```rust
+#[global_allocator]
+static HEAP: libquartz::GrowingHeap = libquartz::GrowingHeap::EMPTY;
+
+// Inside start, using the host-supplied launch table.
+unsafe { HEAP.start(env) }
+```
+
+Give the allocator exclusive use of growth. It rounds each allocation up to whole pages, reuses freed ranges and keeps committed pages until exit. The fixed heap is more economical for tiny objects. See [the growing vector example](../../tests/gems/growing.rs).
+
+### Sharing memory
+
+A row can share one 64 KiB region. Each participating process declares one role such as `buffer shared 1 edit required` or `buffer shared 1 read required`. The host binds it with `buffer shared`. A child receives access only through an explicit grant. A writer can delegate read access. A reader cannot grant writes.
+
+`env.shared(b"buffer")` returns the local address. Use atomic operations or an agreed synchronization protocol. Store offsets inside the region and keep process-private pointers out of it. Copy data into a private buffer before using it for host I/O. A region lasts for one row and starts zeroed. A child may close without erasing data that another process still reads. See [the shared counter example](../../tests/gems/arena.rs).
 
 The session records an exit code, fault, timeout, deadlock, memory refusal or host failure. Finishing closes the job's streams once so peers can observe closure. Only a successful exit can publish a sealed draft. The command line reduces these outcomes to the numeric codes above.
 
@@ -347,7 +515,13 @@ The session records an exit code, fault, timeout, deadlock, memory refusal or ho
 
 The x86-64 loader accepts quartz executables. The first eight bytes are `QGEM`, a version byte and `x64`. Version 2 stores three little-endian u32 byte counts for UTF-8 imports, code and ELF64 relative relocations. Version 3 adds two counts for initialized data and total writable storage. The payload order is imports, code, initialized data, then relocations. Stateless gems still use version 2.
 
-In memory, writable data starts at the next 4 KiB boundary after code. The loader zeroes the remaining storage, checks each relative fixup against the two regions and applies it before execution. Code including padding plus writable storage may occupy up to 1 MiB. The stack is separate. There is no external symbol resolution.
+In memory, writable data starts at the next 4 KiB boundary after code. The loader zeroes the remaining storage, checks each relative fixup against the two regions and applies it before execution. Code including padding plus writable storage may occupy up to 64 MiB. The stack is separate.
+
+Version 4 adds private dynamic linking. The header contains the imports length and module count as little-endian u32 values, then the imports and up to eight modules. A `QMOD` record starts with six u32 lengths for code, initialized state, total writable space, ELF64 RELA, dynamic symbols and symbol strings. Its payload follows that order, omitting the zero-filled portion of writable space. The first module starts at offset zero. Each module has separate page-aligned code and writable state. The combined image including padding fits in 64 MiB. The stored executable still has a separate byte limit, so zero-filled data does not enlarge downloads.
+
+The loader accepts `R_X86_64_RELATIVE` within a module and zero-addend `R_X86_64_GLOB_DAT` and `R_X86_64_64` across modules. It resolves function and data references against strong definitions in the snapshot. Missing or ambiguous references reject the image before execution. The preview limits a package to 4096 symbol entries, 127 bytes per symbol name and 16,384 relocations. The stored size limit is 4 MiB plus space for the relocation budget, 1 KiB of imports and a 20-byte header. There is no host library search, lazy binding or general ELF import.
+
+A directory gem can store a `QLINK 1` list in `main`. Each following line names a file under `assets/lib/` relative to `assets/`. The first file includes the QGEM header. The loader concatenates the listed bytes in order. The same bytes can also travel as a standalone executable. See [the C example](gems.md#try-a-private-library).
 
 ## Host enforcement
 
@@ -355,9 +529,9 @@ Both hosts make code executable and read-only. Writable state and the stack are 
 
 A guest can import `time clock 1 read required` and bind it with `time monotonic`. Each read takes exactly eight bytes and returns an unsigned little-endian millisecond count. Compare readings from the same launch. Native quartz counts 10 ms timer interrupts. The Linux framework measures elapsed time from the start of its broker exchange. Neither value gives the calendar date needed to check certificate validity.
 
-On native quartz, prism and the Depth enter long mode. lattice checks that the row fits in memory before starting it. Each guest gets its own page tables, executable read-only code and a non-executable stack with a guard page (64 KiB normally, 896 KiB for the Ethernet service including its two private pools). A single CPU rotates among runnable guests on timer interrupts and when a guest blocks. Empty Ethernet and blocking serial reads yield until input arrives or the next timer tick. A serial `try-read` returns `WOULD_BLOCK` immediately. When the bridge parks waiting for Ethernet, incoming serial bytes can also wake it. If all runnable work is waiting for devices, the CPU sleeps with the corresponding interrupts enabled. The kernel checks buffer ranges, catches user faults and allows 200 timer ticks per ordinary guest. For a guest with both serial input and Ethernet grants, sending or receiving a frame or parking for the network renews the 200-tick CPU budget. A spin without network progress or a device wait still exhausts it. It reclaims the row together and clears pages before reuse. Boot modules provide snapshots. A disk session can also open a persistent document or a chert tree.
+On native quartz, prism and the Depth enter long mode. lattice checks that the row fits in memory before starting it. Each guest gets its own page tables, executable read-only code and a non-executable stack with a guard page (384 KiB normally, 896 KiB for the Ethernet service including its two private pools). A single CPU rotates among runnable guests on timer interrupts and when a guest blocks. Empty Ethernet and blocking serial reads yield until input arrives or the next timer tick. A serial `try-read` returns `WOULD_BLOCK` immediately. When the bridge parks waiting for Ethernet, incoming serial bytes can also wake it. If all runnable work is waiting for devices, the CPU sleeps with the corresponding interrupts enabled. The kernel checks buffer ranges, catches user faults and allows 200 timer ticks per ordinary guest. For a guest with both serial input and Ethernet grants, sending or receiving a frame or parking for the network renews the 200-tick CPU budget. A spin without network progress or a device wait still exhausts it. Private frames and page tables return to a common pool on exit. The pool uses available RAM between 8 MiB and 1 GiB. Image loading and heap growth check capacity before mapping and clear pages before user access. Boot modules provide snapshots. A disk session can also open a persistent document or a chert tree.
 
-On Linux, the broker snapshots the supplied parts and starts a filtered worker process per guest. Broker threads wake blocked peers on stream progress or closure. Only the package and binding descriptions cross the startup pipe. A seccomp filter permits reading the request reply pipe, writing the request pipe and exiting. The worker has a two-second alarm. The broker checks requests against the same scope as native quartz.
+On Linux, the broker snapshots the supplied parts and starts a filtered worker process per guest. The broker polls a private socket per worker and retries blocked requests as peers make progress. Only the package and binding descriptions cross the socket at startup. A seccomp filter permits reading and writing the designated descriptors and exiting. The worker has a two-second alarm. The broker checks requests against the same scope as native quartz.
 
 The direct open test checks Linux access to a real sibling file. Native quartz rejects that unknown syscall. A separate guest attempts a supervisor-page read. A spin test checks recovery without a cooperative exit. These tests cover selected boundaries. They do not establish safety for arbitrary downloaded code.
 
@@ -373,7 +547,32 @@ launch Applications/Example.gem
 
 Part one is a trusted binding plan. Subsequent parts are input documents numbered from one in the plan. The path is relative to the volume root. For an unmanaged folder the launcher reads `main` directly. If `current` exists, the launcher requires a valid selection and reads `<active>/main` instead. A malformed selector never falls back to another executable. It rejects traversal and nested sessions. Missing and malformed executables return status 20.
 
-The executable gets no directory binding from this lookup. It runs from a snapshot through the ordinary image loader. The native preview reserves one 128 KiB buffer for this snapshot. The Linux adapter allocates it only for a launch request. Neither host reloads an executable during a running session.
+The executable gets no directory binding from this lookup. It runs from a snapshot through the ordinary image loader. Both hosts allocate a bounded launch buffer for disk sessions that request executable snapshots. Its size is the maximum executable image size. A single packed launch scans the directory headers and copies the selected executable or modules and any requested asset into that buffer. Neither host reloads an executable during a running session.
+
+A launch can also name a regular QGEM file at any valid relative path. Each `exec` line accepts the same raw image, directory gem or single-file gem as a launch. The session snapshots each executable before the first row runs. The caller still supplies the grants.
+
+For example, the DarkPlaces check stores the packed gem and a separate game directory on one Chert volume. Its session uses the first external part as the plan.
+
+```text
+QSESSION 1
+directory disk
+exec darkplaces.gem
+@1 1
+```
+
+The plan grants `assets view game`, `out console` and `time monotonic` on separate lines. The engine can read game/data/quake.rc without gaining access to the rest of the volume.
+
+```text
+QSESSION 1
+directory disk
+exec Applications/Example.gem
+exec tools/worker
+@1 1 @2
+```
+
+Run this with `cargo run --offline -- fs session apps.img example.session parent.plan`. Insert `--linux` immediately after `fs` to use the Linux framework. The first gem receives host plan 1 and the worker image as its first input. A plan entry such as `run program 1` authorizes it to spawn the worker. Use `@2` at the start of a row to run the second executable directly.
+
+The loader checks all named images before the first row runs. Up to 32 entries share the executable snapshot buffer. An invalid path, malformed image or exhausted buffer rejects the session with status 20. The host supplies binding plans separately. These ordinary launches do not check publisher signatures.
 
 ### Managed releases
 
@@ -403,3 +602,101 @@ cargo run --offline -- fs read apps.img Applications/Demo.gem/current inspected.
 ```
 
 If an initial install never became visible and `Applications/.stage-Demo.gem` remains, move that hidden directory to a spare name outside Applications before retrying. For a failed update, retain both IDs named in `current`. If the new ID appears on neither line, move its directory aside before using that ID again. On a regular Linux filesystem the same checks work with a file manager and text editor. Avoid editing while a package command is in progress.
+
+## Graphics, input and sound
+
+The [media gem](../../tests/c/media.c) draws a moving floor, moves a crosshair with the arrow keys or mouse and sends a short test tone. It exits after about 1.2 seconds or on Escape. Use low volume. Run `cargo run --offline -- demo` to build it and test the guest without opening a window or playing sound on the host.
+
+To try the same binary on a Linux desktop with X11 or XWayland and a PulseAudio-compatible server, run from the quartz checkout.
+
+```sh
+cd target/proof
+./runner media.plan media.gem
+```
+
+For a native window in QEMU, run from that same directory.
+
+```sh
+qemu-system-x86_64 -machine q35 -cpu max -nodefaults -no-reboot \
+  -kernel kernel.boot -initrd media.plan,media.gem -debugcon stdio \
+  -device isa-debug-exit,iobase=0xf4,iosize=1 -device VGA \
+  -audiodev pa,id=snd -device virtio-sound-pci,streams=1,audiodev=snd
+```
+
+QEMU returns status 1 when the guest exits successfully through the debug port.
+
+The [imports](../../tests/c/media.imports) request three independent grants. A program that draws a picture needs only the display grant. The [plan](../../tests/c/media.plan) selects the providers. Each call in [quartz.h](../../userspace/c/quartz.h) uses the existing scoped read and write operations.
+
+| Binding | Interface | Provider | Revision 1 |
+| --- | --- | --- | --- |
+| screen | display duplex | video | Defaults to 320 × 200 pixels, XRGB8888, top row first |
+| controls | input duplex | events capture | One 8-byte event or zero bytes if idle |
+| sound | audio write | playback | 480 stereo frames per write, signed little-endian 16-bit at 48 kHz |
+
+The original write-only display and read-only input grants still work. The demo now uses duplex grants so it can read the surface size and ask for capture. The C helper sends as many whole rows per 4 KiB request as will fit. A write crossing the end of a frame fails. The next frame starts at row zero. Linux presents a completed frame. Native VGA updates as rows arrive and can tear.
+
+Events begin with kind, key, pressed and button mask, followed by signed little-endian 16-bit X and Y deltas. Kind 1 uses physical set-1 keyboard codes with bit 7 for extended keys. Escape is 1 and the arrows are 200, 203, 205 and 208 for up, left, right and down. Kind 2 reports movement right and down as positive. Button bits 0, 1 and 2 mean left, right and middle. Kind 3 requests window close. Kind 4 signals focus loss. Linux assumes common evdev keycodes and tracks motion within the window. This is a basic physical key subset without text input.
+
+Poll and audio return 1 for an event or accepted period and 0 for empty or busy. Retry the same audio period later on 0. Acceptance means queued. Playback can stop at process exit. Presentation returns 0 on success. All three report errors with -1.
+
+Only one application per concurrent group may own media. The short demo uses the normal time limits. It has no compositor, mixer, GPU interface or accelerated renderer. The test checks device delivery and capability checks. Running a game requires further work.
+
+## Interactive sessions
+
+Use the [interactive plan](../../tests/c/interactive.plan) to run the same gem until you press Escape. From `target/proof` run `./runner interactive.plan media.gem` on Linux. For QEMU substitute `interactive.plan,media.gem` in the command above. The tone ends after 1.2 seconds. The moving floor continues.
+
+```text
+screen video 640x480 interactive
+controls events capture
+sound playback
+time monotonic
+out console
+```
+
+* **Resolution.** The host chooses the surface at launch. Width must be 320–1920 in multiples of eight. Height must be 200–1080. Use `quartz_mode` to read the width, height and interactive flag, then `quartz_frame` to submit a matching pixel buffer. The mode reply contains two little-endian 16-bit dimensions and a 32-bit flag. Omitting `interactive` keeps the normal deadline. A write-only display still takes 320 × 200 via `quartz_present`.
+* **Native display.** On Q35 with `virtio-gpu-pci`, Depth presents XRGB pixels through scanout zero. Quartz renders geometry on the CPU. Only the completed frame is transferred and flushed. Standard VGA remains available on machines without this device.
+* **Native 3D.** On Q35 with `virtio-gpu-gl-pci` and a GL display, Depth translates QG1 batches into VirGL commands. The client transforms vertices. Depth supplies fixed shaders, uploads textures and vertices, submits draws and flushes the scanout. The guest waits for a fence before reusing vertex storage. QEMU handles the virtual GPU through virglrenderer and the host GL driver.
+* **Limits.** One display uses one fixed mode per session. The 3D path reserves 16 MiB for expanded vertices and charges textures against 256 MiB, rounding each allocation up to a power of two with a 4 KiB minimum. It accepts base textures up to 4096 × 4096 and up to two texture units with modulate, replace, add and decal modes. The guest exposes the contiguous chain of supplied mip levels, starting at level zero. The application chooses nearest or linear filtering within and between levels. A gamma table applies to the final scanout. The shared client clips against user planes and sends the resulting lines or triangles over QG1.
+* **Pixel reads.** A duplex QG1 display accepts a separate four-word request `[9, attachment, offset, length]` in little-endian order. Attachment 2 contains BGRA bytes before gamma. Attachment 3 packs 24-bit depth above eight stencil bits. Byte offsets start at the upper left. Read exactly the requested length (1–4096 bytes) on the same handle. The provider reuses the snapshot until the attachment changes or a new command arrives. Reads never count as presentations. Invalid native batches or exhausted budgets stop the display session.
+* **Optional GPU commands.** A host can select `screen video 1280x720 gpu` for interactive fixed-function rendering. The display accepts ordinary pixels until the client writes the three bytes `QG1` at a frame boundary. If acceleration is unavailable or the provider rejects that request the client continues with pixels. Pixel writes may cross scanlines and must contain whole pixels. In command mode the client sends batches of up to 4 KiB. A separate zero word presents a frame. Only successful presentation renews the deadline.
+* **Lifetime.** Only the host plan can select interactive execution. Each completed frame renews the watchdog. Partial frames, input polls and audio writes cannot keep a stalled renderer alive. Linux counts two seconds of wall time, extended to ten seconds once per interval after 256 KiB of reads. Native quartz starts with 200 scheduled timer ticks. After a complete frame, the next budget scales with pixel count from 200 ticks at 320×200 to 6,480 at 1920×1080. An interactive job reading at least 256 KiB gets 800 additional ticks once per frame, including before its first presentation. Further reads cannot extend that deadline. A timeout returns status 22. This policy suits continuous rendering. A desktop program that sleeps between events needs a different policy.
+* **Pointer.** Press C to toggle capture. The crosshair turns green while captured. A duplex input grant requires the explicit `events capture` provider. Write a single byte, 1 to capture or 0 to release, using `quartz_capture`. Linux requires a focused window and uses an X11 grab with a hidden, recentered pointer. Focus loss releases the grab. Native quartz uses relative PS/2 motion and removes edge limits during capture. QEMU controls its own host mouse grab separately.
+
+### Separate assets and user files
+
+Use `assets archive 1 /` to bind the first selected document as a read-only inline chert tree. The broker validates record lengths, parent paths and uniqueness within the available scratch space. It borrows file bytes from the launch snapshot. Native boot reserves those pages until the session ends. Linux reads the inputs into memory with a 768 MiB total limit.
+
+Use `saves edit /` on a dedicated private volume. Sequential creates and replacements can share one transaction. Close each file before opening the next writer. Reads see the original snapshot until successful exit. Directory mutations still take a separate transaction. Choose a small or large image according to expected save size.
+
+### On-demand assets
+
+On Linux use `runner --volume saves.img --mount SESSION APP.gem PLAN base.tree`. The session selects the executable and trusted plan with `1 2` after the usual `directory disk` line. The plan can bind `assets mounted /` and `saves edit /`. The asset must be a parent-first inline chert tree. Only the headers are collected up front. The broker reads a file range from the open gem when the application requests it. Keep the gem unchanged while open. Publish replacements atomically.
+
+Both hosts can also mount a gem stored on an indexed chert volume. This example selects a private tree and launches the gem as program 1 with an external plan in part 1.
+
+```
+QSESSION 1
+directory disk
+mount Applications/Example.gem
+asset base.tree
+@1 1
+```
+
+Grant `saves edit profiles/example` on that shared volume so the app cannot edit its own code. Create that directory first. Use `assets mounted baseoa` to expose only a subtree. The preview accepts one mounted asset per session, with signed 32-bit seek positions. Mounted archive headers share the session scratch budget. New large volumes verify payload sectors on demand.
+
+### Launch from a read-only gem volume
+
+Native quartz accepts a single serialized gem as a raw VirtIO volume. Pad a copy to the next 512-byte sector boundary without changing the archive length field. The external session selects the volume root and optionally one asset.
+
+```
+QSESSION 1
+directory disk
+launch /
+asset message
+```
+
+Supply the trusted application plan separately. The loader seeks over unselected entries. The selected asset and executable must fit together in launch scratch. This mode does not mount a writable saves disk or verify a publisher signature. Use trusted inputs. The archive proof launches a document reader beyond a sparse 1 GiB entry.
+
+For a large directory on the same read-only image, replace `asset message` with `mount base.tree` and bind `assets mounted /` in the trusted plan. The selected entry under `assets/` contains the inline directory records without the 16-byte archive header. The native loader indexes the headers and reads ranges from the guest disk on demand. The image must be padded to the next sector boundary. This mode has no writable profile.
+
+For a Linux application with a private writable volume, use `runner --volume SAVES.img --packed SESSION APP.gem PLAN ASSET`. The caller supplies the session and plan. Only the chosen asset under `assets/` and the executable enter the launch snapshot. The session uses the ordinary disk directory form with parts 1, 2 and 3.

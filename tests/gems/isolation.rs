@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+mod panic;
+
 // Both instances use the same virtual stack addresses on native quartz.
 // Exchange a byte through two directed links while retaining private state.
 use libquartz::Launch;
@@ -28,11 +30,4 @@ pub extern "C" fn start(env: &Launch) -> ! {
         }
     }
     (env.exit)(0)
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
-    }
 }

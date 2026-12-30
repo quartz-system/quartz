@@ -1,10 +1,11 @@
 //! End-to-end launch scenarios shared by both hosts.
 use super::{BANNER, count_parts, vm};
+use crate::fixture;
 use std::{fs, process::Command};
 pub(super) fn verify(linux: bool) {
-    fs::write("document.txt", "hello quartz").unwrap();
-    fs::write("other.txt", "second document\nαβγ").unwrap();
-    fs::write("sibling.txt", "private").unwrap();
+    fixture("document.txt", "hello quartz");
+    fixture("other.txt", "second document\nαβγ");
+    fixture("sibling.txt", "private");
     let normal = fs::read_to_string("../../compositions/document.plan").unwrap();
     let join = fs::read_to_string("../../compositions/join.plan").unwrap();
     test(linux, "clock", "time monotonic", Some(""));
@@ -20,42 +21,23 @@ pub(super) fn verify(linux: bool) {
         test(linux, "document", plan, Some(&transcript));
     }
     assert_eq!(fs::read("document.gem").unwrap(), before);
-    test(
-        linux,
-        "tide",
+    for plan in [
         "request serial\nresponse console\nnic ethernet",
-        None,
-    );
-    test(
-        linux,
-        "tide",
         "request serial\nresponse console\nclock monotonic",
-        None,
-    );
-    test(
-        linux,
-        "tide",
         "request serial\nresponse console\nclock monotonic\nnic 2",
-        None,
-    );
-    test(
-        linux,
-        "join",
-        &join,
-        Some("hello quartzsecond document\nαβγ"),
-    );
-    test(
-        linux,
-        "join",
-        "right 1\nout console\nleft 2",
-        Some("second document\nαβγhello quartz"),
-    );
-    test(
-        linux,
-        "join",
-        "out console\nright 1\nleft 1",
-        Some("hello quartzhello quartz"),
-    );
+    ] {
+        test(linux, "tide", plan, None);
+    }
+    for (plan, expected) in [
+        (join.as_str(), "hello quartzsecond document\nαβγ"),
+        (
+            "right 1\nout console\nleft 2",
+            "second document\nαβγhello quartz",
+        ),
+        ("out console\nright 1\nleft 1", "hello quartzhello quartz"),
+    ] {
+        test(linux, "join", plan, Some(expected));
+    }
     for plan in [
         "out console\nleft 1",
         "left 1\nright 2",
@@ -73,15 +55,15 @@ pub(super) fn verify(linux: bool) {
         ("x".repeat(8193) + "\tmore\r\nend", "1 3 8203\n"),
         (" \n\t".to_string(), "1 0 3\n"),
     ] {
-        fs::write("words.txt", text).unwrap();
+        fixture("words.txt", text);
         both(linux, &count_parts("words.txt"), 0, expected);
         println!("PASS cat | wc {}", expected.trim());
     }
     let long = "abcdefghij".repeat(8193);
-    fs::write("long.txt", &long).unwrap();
-    fs::write("long.plan", &normal).unwrap();
+    fixture("long.txt", &long);
+    fixture("long.plan", &normal);
     let body = format!("{BANNER}{long}\n");
-    both(linux, &["long.plan", "document.gem", "long.txt"], 0, &body);
+    scenario(linux, "long.plan,document.gem,long.txt", 0, &body);
     println!("PASS {} bytes in one grant", long.len());
     for (label, old, new) in [
         ("interface revision", "document 1", "document 9"),
@@ -94,7 +76,7 @@ pub(super) fn verify(linux: bool) {
             .position(|bytes| bytes == old.as_bytes())
             .unwrap();
         bad[pos..pos + old.len()].copy_from_slice(new.as_bytes());
-        fs::write("broken.gem", bad).unwrap();
+        fixture("broken.gem", bad);
         test(linux, "broken", &normal, None);
         println!("Rejected {label}");
     }
@@ -104,84 +86,58 @@ pub(super) fn verify(linux: bool) {
     invalid.extend(u64::MAX.to_le_bytes());
     invalid.extend(8u64.to_le_bytes());
     invalid.extend(0u64.to_le_bytes());
-    fs::write("broken.gem", invalid).unwrap();
+    fixture("broken.gem", invalid);
     test(linux, "broken", &normal, None);
     let mut broken = before;
     broken.pop();
-    fs::write("broken.gem", broken).unwrap();
+    fixture("broken.gem", broken);
     test(linux, "broken", &normal, None);
-    fs::write("forward.plan", "in link 1\nout link 2").unwrap();
-    fs::write("sink.plan", "in link 2\ndisplay console").unwrap();
-    fs::write("send.plan", "out link 1").unwrap();
-    fs::write("ping.plan", "seed 1\nin link 1\nout link 2").unwrap();
-    fs::write("pong.plan", "seed 1\nin link 2\nout link 1").unwrap();
-    fs::write("reverse.plan", "in link 2\nout link 1").unwrap();
-    fs::write("recv.plan", "in link 1").unwrap();
-    fs::write("pair.plan", &join).unwrap();
-    fs::write("private.plan", "display console").unwrap();
-    fs::write("granted.plan", &normal).unwrap();
-    fs::write("empty.plan", "\n").unwrap();
+    fixture("forward.plan", "in link 1\nout link 2");
+    fixture("sink.plan", "in link 2\ndisplay console");
+    fixture("send.plan", "out link 1");
+    fixture("ping.plan", "seed 1\nin link 1\nout link 2");
+    fixture("pong.plan", "seed 1\nin link 2\nout link 1");
+    fixture("reverse.plan", "in link 2\nout link 1");
+    fixture("recv.plan", "in link 1");
+    fixture("pair.plan", &join);
+    fixture("private.plan", "display console");
+    fixture("granted.plan", &normal);
+    fixture("empty.plan", "\n");
 
     let output =
         format!("{BANNER}hello quartz\n{BANNER}no document\n{BANNER}second document\nαβγ\n");
-    batch(linux, "1 2 3\n1 4\n1 2 5", 0, &output);
-    batch(linux, "1 2 3\n6 7\n1 4\n1 2 5", 21, &output);
-    batch(linux, "8 7\n1 4", 22, &format!("{BANNER}no document\n"));
+    let missing = format!("{BANNER}no document\n");
+    let batch = |rows: &str, status, output: &str| session(linux, rows, status, output, check);
+    batch("1 2 3\n1 4\n1 2 5", 0, &output);
+    batch("1 2 3\n6 7\n1 4\n1 2 5", 21, &output);
+    batch("8 7\n1 4", 22, &missing);
     batch(
-        linux,
         "9 10 3 5 |\n1 2 previous",
         0,
         &format!("{BANNER}hello quartzsecond document\nαβγ\n"),
     );
+    batch("6 7 |\n1 2 previous\n1 4", 21, &missing);
+    batch("1 2 11 |\n1 2 previous\n1 4", 23, &missing);
     batch(
-        linux,
-        "6 7 |\n1 2 previous\n1 4",
-        21,
-        &format!("{BANNER}no document\n"),
-    );
-    batch(
-        linux,
-        "1 2 11 |\n1 2 previous\n1 4",
-        23,
-        &format!("{BANNER}no document\n"),
-    );
-    batch(
-        linux,
         "9 10 3 3 |\n9 10 previous 3 |\n1 2 previous",
         0,
         &format!("{BANNER}hello quartzhello quartzhello quartz\n"),
     );
-    batch(linux, "1 2 previous", 20, "");
-    batch(linux, "1 2 3\n1 2 99", 20, "");
-    batch(linux, "20 21 3 & 20 22 5", 0, "");
-    batch(linux, "12 13 11 & 12 14", 0, &long);
-    batch(linux, "12 16 & 12 15 & 12 13 11", 0, &long);
-    batch(linux, "6 7 & 12 13 11 & 12 14 & 6 7", 21, &long);
-    batch(
-        linux,
-        "6 17 & 12 14\n1 4",
-        21,
-        &format!("{BANNER}no document\n"),
-    );
-    batch(linux, "6 18 & 12 13 11", 21, "");
-    batch(linux, "12 13 11 & 6 18", 5, "");
-    batch(linux, "12 13 3 & 12 13 5 & 12 14", 20, "");
-    batch(linux, "12 14", 20, "");
-    batch(linux, "6 7 & 6 7 & 6 7 & 6 7 & 6 7", 20, "");
-    batch(
-        linux,
-        "12 15 & 12 19\n1 4",
-        24,
-        &format!("{BANNER}no document\n"),
-    );
-    batch(linux, "12 15 & 12 19 & 6 7", 24, "");
-    batch(
-        linux,
-        "8 17 & 12 14 & 1 4",
-        22,
-        &format!("{BANNER}no document\n"),
-    );
-    page_checks();
+    batch("1 2 previous", 20, "");
+    batch("1 2 3\n1 2 99", 20, "");
+    batch("20 21 3 & 20 22 5", 0, "");
+    batch("12 13 11 & 12 14", 0, &long);
+    batch("12 16 & 12 15 & 12 13 11", 0, &long);
+    batch("6 7 & 12 13 11 & 12 14 & 6 7", 21, &long);
+    batch("6 17 & 12 14\n1 4", 21, &missing);
+    batch("6 18 & 12 13 11", 21, "");
+    batch("12 13 11 & 6 18", 5, "");
+    batch("12 13 3 & 12 13 5 & 12 14", 20, "");
+    batch("12 14", 20, "");
+    batch("6 7 & 6 7 & 6 7 & 6 7 & 6 7", 20, "");
+    batch("12 15 & 12 19\n1 4", 24, &missing);
+    batch("12 15 & 12 19 & 6 7", 24, "");
+    session(linux, "8 17 & 12 14 & 1 4", 22, &missing, check_preemption);
     saves(linux);
     for (ram, status, body) in [("8M", 51, ""), ("9M", 1, long.as_str())] {
         let mut small = vm(
@@ -203,8 +159,8 @@ pub(super) fn verify(linux: bool) {
 }
 
 fn saves(linux: bool) {
-    fs::write("original", "old").unwrap();
-    fs::write("edit.plan", "source 1\ntarget replace\nmode 2").unwrap();
+    fixture("original", "old");
+    fixture("edit.plan", "source 1\ntarget replace\nmode 2");
     let args = [
         "edit.session",
         "save.gem",
@@ -229,17 +185,16 @@ fn saves(linux: bool) {
         ("timeout after seal", "new", 22, "old"),
         ("error after seal", "new", 7, "old"),
     ] {
-        fs::write("replacement", input).unwrap();
-        fs::write("action", mode).unwrap();
-        fs::write(
+        fixture("replacement", input);
+        fixture("action", mode);
+        fixture(
             "edit.session",
             "QSESSION 1\ndocument 3\n1 2 6 7 & 4 5 current\n4 5 current\n4 5 3",
-        )
-        .unwrap();
+        );
         both(linux, &args, status, &format!("old{visible}old"));
         println!("PASS save {mode}");
         if linux {
-            fs::write("published", "old").unwrap();
+            fixture("published", "old");
             let old = fs::File::open("published").unwrap();
             let mut host = Command::new("timeout");
             host.args(["8", "./runner", "--publish", "published"])
@@ -253,12 +208,11 @@ fn saves(linux: bool) {
         }
     }
     if linux {
-        fs::write("action", "save").unwrap();
-        fs::write(
+        fixture("action", "save");
+        fixture(
             "edit.session",
             "QSESSION 1\ndocument 3\n1 2 6 7\n4 5 current",
-        )
-        .unwrap();
+        );
         let failed = Command::new("./runner")
             .args(["--publish", "."])
             .args(args)
@@ -268,7 +222,7 @@ fn saves(linux: bool) {
         assert_eq!(failed.stdout, b"old");
         println!("PASS Linux publication failure");
     }
-    fs::write("action", "fault").unwrap();
+    fixture("action", "fault");
     for (name, rows, status, visible) in [
         (
             "last good revision",
@@ -285,7 +239,7 @@ fn saves(linux: bool) {
         ("replace twice", "1 8 6\n1 8 3\n4 5 current", 0, "old"),
         ("duplicate writers", "4 5 current\n1 8 6 & 1 8 6", 20, ""),
     ] {
-        fs::write("edit.session", format!("QSESSION 1\ndocument 3\n{rows}")).unwrap();
+        fixture("edit.session", format!("QSESSION 1\ndocument 3\n{rows}"));
         both(linux, &args, status, visible);
         println!("PASS save {name}");
     }
@@ -295,7 +249,7 @@ fn saves(linux: bool) {
         "document 0\n4 5 current",
         "document 9\n1 8 6",
     ] {
-        fs::write("edit.session", format!("QSESSION 1\n{rows}")).unwrap();
+        fixture("edit.session", format!("QSESSION 1\n{rows}"));
         both(linux, &args, 20, "");
         println!("PASS denied save plan {rows:?}");
     }
@@ -304,19 +258,19 @@ fn saves(linux: bool) {
         "source 1\ntarget 1",
         "source replace\ntarget replace",
     ] {
-        fs::write("bad-save.plan", plan).unwrap();
-        both(linux, &["bad-save.plan", "save.gem", "original"], 20, "");
+        fixture("bad-save.plan", plan);
+        scenario(linux, "bad-save.plan,save.gem,original", 20, "");
         println!("PASS denied standalone save {plan:?}");
     }
     assert_eq!(fs::read("original").unwrap(), b"old");
 }
 
 fn page_checks() {
-    fs::write("page.plan", "test 1").unwrap();
-    for mode in ["guard", "write", "execute", "clear"] {
-        fs::write("mode", mode).unwrap();
+    fixture("page.plan", "test 1");
+    for mode in ["direct", "guard", "write", "execute", "clear"] {
+        fixture("mode", mode);
         let expected = if mode == "clear" { 1 } else { 43 };
-        fs::write("pages.session", "QSESSION 1\n1 2 3\n1 2 3\n4 5").unwrap();
+        fixture("pages.session", "QSESSION 1\n1 2 3\n1 2 3\n4 5");
         check(
             vm("pages.session,pages.gem,page.plan,mode,document.gem,private.plan"),
             expected,
@@ -327,7 +281,7 @@ fn page_checks() {
 }
 
 fn test(linux: bool, name: &str, plan: &str, expected: Option<&str>) {
-    fs::write("test.plan", plan).unwrap();
+    fixture("test.plan", plan);
     let gem = format!("{name}.gem");
     let code = if expected.is_some() { 0 } else { 20 };
     both(
@@ -342,8 +296,8 @@ fn test(linux: bool, name: &str, plan: &str, expected: Option<&str>) {
     );
 }
 
-fn batch(linux: bool, rows: &str, status: i32, output: &str) {
-    fs::write("batch", format!("QSESSION 1\n{rows}\n")).unwrap();
+fn session(linux: bool, rows: &str, status: i32, output: &str, verify: fn(Command, i32, &str)) {
+    fixture("batch", format!("QSESSION 1\n{rows}\n"));
     let args = [
         "batch",
         "document.gem",
@@ -369,16 +323,7 @@ fn batch(linux: bool, rows: &str, status: i32, output: &str) {
         "ping.plan",
         "pong.plan",
     ];
-    if rows.starts_with("8 17 &") {
-        check_preemption(vm(&args.join(",")), 45, output);
-        if linux {
-            let mut host = Command::new("timeout");
-            host.args(["8", "./runner"]).args(args);
-            check_preemption(host, 22, output);
-        }
-    } else {
-        both(linux, &args, status, output);
-    }
+    hosts(linux, &args, status, output, verify);
     let reason = match status {
         0 => "completed",
         5 => "noticed a closed reader",
@@ -393,12 +338,26 @@ fn batch(linux: bool, rows: &str, status: i32, output: &str) {
 }
 
 pub(super) fn both(linux: bool, args: &[&str], code: i32, expected: &str) {
-    check(vm(&args.join(",")), 2 * code + 1, expected);
+    hosts(linux, args, code, expected, check)
+}
+
+fn hosts(linux: bool, args: &[&str], code: i32, expected: &str, verify: fn(Command, i32, &str)) {
+    verify(vm(&args.join(",")), 2 * code + 1, expected);
     if linux {
         let mut host = Command::new("timeout");
         host.args(["8", "./runner"]).args(args);
-        check(host, code, expected);
+        verify(host, code, expected);
     }
+}
+
+// Fixed boot lists use QEMU's module syntax. Dynamic arguments stay separate.
+pub(super) fn scenario(linux: bool, modules: &str, code: i32, expected: &str) {
+    both(
+        linux,
+        &modules.split(',').collect::<Vec<_>>(),
+        code,
+        expected,
+    );
 }
 
 // Output must be visible while the spinner is still running. Waiting until
@@ -423,7 +382,7 @@ fn check_preemption(mut cmd: Command, code: i32, expected: &str) {
     println!("Peer finished {lead} ms before group exit");
 }
 
-fn check(mut cmd: Command, code: i32, expected: &str) {
+pub(super) fn check(mut cmd: Command, code: i32, expected: &str) {
     let result = cmd.output().unwrap();
     let output = &result.stdout;
     assert!(
@@ -439,118 +398,99 @@ fn check(mut cmd: Command, code: i32, expected: &str) {
 }
 
 pub(super) fn memory(linux: bool) {
-    fs::write("memory.plan", "mode 1\nout console").unwrap();
+    fixture("private.plan", "display console");
+    page_checks();
+    fixture("memory.plan", "mode 1\nout console");
     for (mode, status, output) in [("M", 0, "M"), ("f", 7, ""), ("x", 21, ""), ("w", 21, "")] {
-        fs::write("mode", mode).unwrap();
-        both(
-            linux,
-            &["memory.plan", "memory.gem", "mode"],
-            status,
-            output,
-        );
+        fixture("mode", mode);
+        scenario(linux, "memory.plan,memory.gem,mode", status, output);
     }
-    fs::write("mode", "M").unwrap();
-    fs::write("fail", "f").unwrap();
-    fs::write(
+    fixture("mode", "M");
+    fixture("fail", "f");
+    fixture(
         "memory.session",
         "QSESSION 1\n1 2 3 & 1 2 3\n1 2 4\n1 2 3\n",
-    )
-    .unwrap();
-    both(
+    );
+    scenario(
         linux,
-        &[
-            "memory.session",
-            "memory.gem",
-            "memory.plan",
-            "mode",
-            "fail",
-        ],
+        "memory.session,memory.gem,memory.plan,mode,fail",
         7,
         "MMM",
     );
-    fs::write(
+    fixture(
         "parent.plan",
         "run program 1\nout console\ninput 2\nsecret 3\nonce 2 once\nbad 4\ncrash 5",
-    )
-    .unwrap();
-    fs::write("secret", "S").unwrap();
-    fs::write("crash", "x").unwrap();
-    both(
-        linux,
-        &[
+    );
+    fixture("secret", "S");
+    fixture("crash", "x");
+    let parent = |program: &str, mode: &str, status, expected: &str| {
+        let args = [
             "parent.plan",
             "parent.gem",
-            "memory.gem",
-            "mode",
+            program,
+            mode,
             "secret",
             "fail",
             "crash",
-        ],
-        0,
-        "MS",
-    );
-    fs::write(
+        ];
+        both(linux, &args, status, expected);
+    };
+    parent("memory.gem", "mode", 0, "MS");
+    fixture(
         "parent.session",
         "QSESSION 1\n1 2 3 4 4 5 6 & 1 2 3 4 4 5 6\n",
-    )
-    .unwrap();
-    both(
+    );
+    scenario(
         linux,
-        &[
-            "parent.session",
-            "parent.gem",
-            "parent.plan",
-            "memory.gem",
-            "mode",
-            "fail",
-            "crash",
-        ],
+        "parent.session,parent.gem,parent.plan,memory.gem,mode,fail,crash",
         0,
         "MMMM",
     );
-    fs::write("parent-fault", "P").unwrap();
-    both(
-        linux,
-        &[
-            "parent.plan",
-            "parent.gem",
-            "memory.gem",
-            "parent-fault",
-            "secret",
-            "fail",
-            "crash",
-        ],
-        21,
-        "PS",
+    fixture("parent-fault", "P");
+    parent("memory.gem", "parent-fault", 21, "PS");
+    parent("secret", "mode", 20, "");
+    println!("PASS independent parents, scoped spawn, faults, stale waits and implicit join");
+    fixture("tree.session", "QSESSION 1\n1 2 1 3 4\n");
+    fixture(
+        "tree.plan",
+        "branch program 1\nspin program 2\nrelay program 3\nsend link 1\ninput link 1\noutput link 2\nreceive link 2",
     );
-    both(
+    scenario(
         linux,
-        &[
-            "parent.plan",
-            "parent.gem",
-            "secret",
-            "mode",
-            "secret",
-            "fail",
-            "crash",
-        ],
-        20,
+        "tree.session,tree.gem,tree.plan,spin.gem,relay.gem",
+        0,
         "",
     );
-    println!("PASS independent parents, scoped spawn, faults, stale waits and implicit join");
+    println!(
+        "PASS nested spawn, four descendants, delegated 12 KiB relay, subtree termination and EOF"
+    );
+    fixture(
+        "arena.plan",
+        "worker program 1\nspace shared\nout console\nearly 2",
+    );
+    fixture("arena.session", "QSESSION 1\n1 2 1 3\n1 2 1 3\n");
+    scenario(linux, "arena.session,arena.gem,arena.plan,mode", 0, "MM");
+    // Enough RAM for the parent and one child only. Each exit must recycle frames.
+    let mut small = vm("arena.session,arena.gem,arena.plan,mode");
+    small.args(["-m", "13M"]);
+    check(small, 1, "MM");
+    println!("PASS growth across 2 MiB, shared atomics, read-only delegation and fresh rows");
+    fixture("growing.plan", "out console");
+    scenario(linux, "growing.plan,growing.gem", 0, "B");
+    println!("PASS 1536 KiB Vec, allocation failure, live Box and page reuse");
     let image = fs::read("memory.gem").unwrap();
     assert_eq!(&image[..8], b"QGEM\x03x64");
     for (pos, value) in [(20, u32::MAX), (24, 0), (24, u32::MAX)] {
         let mut bad = image.clone();
         bad[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
-        fs::write("bad-state.gem", bad).unwrap();
-        both(linux, &["memory.plan", "bad-state.gem", "mode"], 20, "");
+        fixture("bad-state.gem", bad);
+        scenario(linux, "memory.plan,bad-state.gem,mode", 20, "");
     }
     let mut bad = image;
     let last = bad.len() - 24;
     let end = u32::from_le_bytes(bad[12..16].try_into().unwrap());
     bad[last..last + 8].copy_from_slice(&u64::from(end - 4).to_le_bytes());
-    fs::write("bad-state.gem", bad).unwrap();
-    both(linux, &["memory.plan", "bad-state.gem", "mode"], 20, "");
+    fixture("bad-state.gem", bad);
+    scenario(linux, "memory.plan,bad-state.gem,mode", 20, "");
     println!("PASS writable globals, private heap, reuse, exhaustion, NX and relaunch");
 }

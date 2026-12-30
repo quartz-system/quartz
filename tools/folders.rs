@@ -1,10 +1,12 @@
 //! Drive the same directory guest on a native volume or a hosted snapshot.
+mod profiles;
 use super::{Input, storage, vm};
+use crate::fixture;
 pub(super) mod network;
-pub(super) mod shared;
 pub(super) mod packages;
 mod pipeline;
 mod remote;
+pub(super) mod shared;
 pub(crate) use packages::{admin, build};
 use std::{fs, io::Write, path::Path, process::Command};
 
@@ -13,14 +15,13 @@ fn request(action: u8, path: &str, root: &str, edit: bool) {
     let role = if edit { "writer edit" } else { "root view" };
     assert!(!root.chars().any(char::is_whitespace));
     let input = if action == 2 { "input 2\n" } else { "" };
-    fs::write(
+    fixture(
         "folder.plan",
         format!("{role} {root}\nrequest 1\n{input}display console"),
-    )
-    .unwrap();
+    );
     let mut data = vec![action];
     data.extend(path.as_bytes());
-    fs::write("folder.request", data).unwrap();
+    fixture("folder.request", data);
 }
 
 fn native(image: &Path, input: &str, status: i32) -> Vec<u8> {
@@ -29,10 +30,18 @@ fn native(image: &Path, input: &str, status: i32) -> Vec<u8> {
     result.stdout
 }
 
+fn folder_inputs(input: &str) -> [&str; 5] {
+    [
+        "folder.session",
+        "folder.gem",
+        "folder.plan",
+        "folder.request",
+        input,
+    ]
+}
+
 fn folder_vm(input: &str) -> Command {
-    vm(&format!(
-        "folder.session,folder.gem,folder.plan,folder.request,{input}"
-    ))
+    vm(&folder_inputs(input).join(","))
 }
 
 fn folder_output(image: &Path, linux: bool, input: &str) -> std::io::Result<std::process::Output> {
@@ -43,13 +52,7 @@ fn folder_output(image: &Path, linux: bool, input: &str) -> std::io::Result<std:
     Command::new("timeout")
         .args(["8", "./runner", "--volume"])
         .arg(image)
-        .args([
-            "folder.session",
-            "folder.gem",
-            "folder.plan",
-            "folder.request",
-            input,
-        ])
+        .args(folder_inputs(input))
         .output()
 }
 
@@ -61,8 +64,8 @@ fn volume(image: &Path, input: &str, status: i32) -> Vec<u8> {
 
 fn apps(image: &Path, linux: bool, scope: &str) -> Vec<u8> {
     assert!(!scope.chars().any(char::is_whitespace));
-    fs::write("list.plan", format!("root view {scope}\ndisplay console")).unwrap();
-    fs::write("list.session", "QSESSION 1\ndirectory disk\n1 2").unwrap();
+    fixture("list.plan", format!("root view {scope}\ndisplay console"));
+    fixture("list.session", "QSESSION 1\ndirectory disk\n1 2");
     disk(image, linux, &["list.session", "list.gem", "list.plan"], 0)
 }
 
@@ -84,7 +87,7 @@ fn launch(
     } else {
         docs
     };
-    fs::write("launch.session", session).unwrap();
+    fixture("launch.session", session);
     let mut parts = vec!["launch.session", plan];
     parts.extend_from_slice(docs);
     disk(image, linux, &parts, status)
@@ -104,46 +107,26 @@ fn disk(image: &Path, linux: bool, parts: &[&str], status: i32) -> Vec<u8> {
     out.stdout
 }
 
-pub fn run(base: &Path, args: &[String]) {
-    if let [cmd, host] = args
-        && cmd == "resolve"
-    {
-        match network::Session::default().resolve(host) {
-            Ok(address) => println!("{address}"),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1)
-            }
+pub fn run(base: &Path, args: &[String]) -> std::io::Result<()> {
+    match args {
+        [cmd, host] if cmd == "resolve" => {
+            println!("{}", network::Session::default().resolve(host)?);
+            return Ok(());
         }
-        return;
-    }
-    if let [cmd, url, destination] = args
-        && cmd == "fetch"
-    {
-        if let Err(error) = network::Session::default()
-            .fetch(url, 16 << 20, None)
-            .and_then(|bytes| fs::File::create_new(base.join(destination))?.write_all(&bytes))
-        {
-            eprintln!("{error}");
-            std::process::exit(1)
+        [cmd, url, destination] if cmd == "fetch" => {
+            let bytes = network::Session::default().fetch(url, 16 << 20, None)?;
+            return fs::File::create_new(base.join(destination))?.write_all(&bytes);
         }
-        return;
-    }
-    if let [op, dir] = args
-        && matches!(op.as_str(), "example" | "source-example")
-    {
-        return packages::example(&base.join(dir), op == "source-example");
-    }
-    if let [op, dir, meta @ ..] = args
-        && op == "manifest"
-    {
-        let mut args = vec![base.join(dir).to_str().unwrap().to_owned()];
-        args.extend_from_slice(meta);
-        if let Err(error) = packages::manifest(&args) {
-            eprintln!("{error}");
-            std::process::exit(1)
+        [op, dir] if matches!(op.as_str(), "example" | "source-example") => {
+            packages::example(&base.join(dir), op == "source-example");
+            return Ok(());
         }
-        return;
+        [op, dir, meta @ ..] if op == "manifest" => {
+            let mut args = vec![base.join(dir).to_str().unwrap().to_owned()];
+            args.extend_from_slice(meta);
+            return packages::manifest(&args);
+        }
+        _ => {}
     }
     let (linux, args) = match args {
         [flag, rest @ ..] if flag == "--linux" => (true, rest),
@@ -152,7 +135,8 @@ pub fn run(base: &Path, args: &[String]) {
     if let [op, source, dest] = args
         && op == "upgrade"
     {
-        return storage::upgrade(&base.join(source), &base.join(dest));
+        storage::upgrade(&base.join(source), &base.join(dest));
+        return Ok(());
     }
     let (scope, args) = match args {
         [flag, root, rest @ ..] if flag == "--scope" => (Some(root.as_str()), rest),
@@ -162,15 +146,9 @@ pub fn run(base: &Path, args: &[String]) {
         panic!("fs init IMAGE")
     };
     let image = base.join(image);
+    let mut stdout = std::io::stdout();
     if op == "run-verified" {
-        match packages::verified(&image, linux, base, tail) {
-            Ok(bytes) => std::io::stdout().write_all(&bytes).unwrap(),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1)
-            }
-        }
-        return;
+        return stdout.write_all(&packages::verified(&image, linux, base, tail)?);
     }
     if matches!(
         op.as_str(),
@@ -188,15 +166,34 @@ pub fn run(base: &Path, args: &[String]) {
             | "export"
     ) {
         let root = scope.unwrap_or("Applications");
-        if let Err(error) = packages::change(&image, linux, root, op, tail, base) {
-            eprintln!("{op}: {error}");
-            std::process::exit(1);
-        }
-        return;
+        return packages::change(&image, linux, root, op, tail, base)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{op}: {e}")));
     }
     let scope = scope.unwrap_or("/");
+    if op == "init-large" && tail.is_empty() && scope == "/" {
+        storage::init_large(&image);
+        return Ok(());
+    }
     if op == "init" && tail.is_empty() && scope == "/" {
-        return storage::init_tree(&image);
+        storage::init_tree(&image);
+        return Ok(());
+    }
+    if let ("session", [session, parts @ ..]) = (op.as_str(), tail) {
+        assert_eq!(scope, "/", "the session contains its own grants");
+        assert!(!parts.is_empty() && parts.len() < 32);
+        let policy = Input::open(&base.join(session), 2048);
+        assert!(
+            fs::read(&policy.0)
+                .unwrap()
+                .starts_with(b"QSESSION 1\ndirectory disk\n")
+        );
+        let inputs: Vec<_> = parts
+            .iter()
+            .map(|file| Input::open(&base.join(file), 1024 * 1024))
+            .collect();
+        let mut names = vec![policy.0.as_str()];
+        names.extend(inputs.iter().map(|i| i.0.as_str()));
+        return stdout.write_all(&disk(&image, linux, &names, 0));
     }
     if let ("run", [path, plan, docs @ ..]) = (op.as_str(), tail) {
         assert_eq!(scope, "/", "supply the full gem path for run");
@@ -204,29 +201,21 @@ pub fn run(base: &Path, args: &[String]) {
         if let [arg] = docs
             && arg.starts_with("--asset=")
         {
-            std::io::stdout()
-                .write_all(&launch(&image, linux, path, &policy.0, &[arg], 0))
-                .unwrap();
-            return;
+            return stdout.write_all(&launch(&image, linux, path, &policy.0, &[arg], 0));
         }
         let inputs: Vec<_> = docs
             .iter()
             .map(|doc| Input::open(&base.join(doc), 1024 * 1024))
             .collect();
         let names: Vec<_> = inputs.iter().map(|i| i.0.as_str()).collect();
-        std::io::stdout()
-            .write_all(&launch(&image, linux, path, &policy.0, &names, 0))
-            .unwrap();
-        return;
+        return stdout.write_all(&launch(&image, linux, path, &policy.0, &names, 0));
     }
     if op == "apps" && tail.is_empty() {
-        std::io::stdout()
-            .write_all(&apps(&image, linux, scope))
-            .unwrap();
-        return;
+        return stdout.write_all(&apps(&image, linux, scope));
     }
     let pair;
     let (action, path) = match (op.as_str(), tail) {
+        ("contents", [path]) => (8, path.as_str()),
         ("ls", []) => (5, ""),
         ("ls", [path]) => (5, path.as_str()),
         ("mkdir", [path]) => (3, path.as_str()),
@@ -239,35 +228,39 @@ pub fn run(base: &Path, args: &[String]) {
         ("read", [path, _]) => (1, path.as_str()),
         ("write", [path, _]) => (2, path.as_str()),
         _ => panic!(
-            "fs init IMAGE | ls IMAGE [DIR] | mkdir/rm/rm-tree IMAGE PATH | mv IMAGE FROM TO | read/write IMAGE PATH FILE"
+            "fs init IMAGE | init-large IMAGE | ls IMAGE [DIR] | contents IMAGE PATH | mkdir/rm/rm-tree IMAGE PATH | mv IMAGE FROM TO | read/write IMAGE PATH FILE"
         ),
     };
     request(action, path, scope, matches!(action, 2..=4 | 6..=7));
-    let input = (action == 2).then(|| Input::open(&base.join(&tail[1]), storage::layout::PAYLOAD));
+    let limit = if fs::metadata(&image).unwrap().len() >= storage::LARGE_BYTES {
+        64 * 1024 * 1024
+    } else {
+        storage::layout::PAYLOAD
+    };
+    let input = (action == 2).then(|| Input::open(&base.join(&tail[1]), limit));
     let launch = if linux { volume } else { native };
     let bytes = launch(&image, input.as_ref().map_or("folder.request", |i| &i.0), 0);
     if action == 1 {
         storage::create(&base.join(&tail[1]), &bytes);
     }
-    if action == 5 {
-        std::io::stdout().write_all(&bytes).unwrap();
+    if matches!(action, 5 | 8) {
+        stdout.write_all(&bytes)?;
     }
+    Ok(())
 }
 
+const SNAPSHOT: [&str; 6] = [
+    "host.session",
+    "folder.gem",
+    "folder.plan",
+    "folder.request",
+    "content",
+    "snapshot",
+];
 fn hosted() -> std::process::Output {
     Command::new("timeout")
-        .args([
-            "8",
-            "./runner",
-            "--publish",
-            "snapshot",
-            "host.session",
-            "folder.gem",
-            "folder.plan",
-            "folder.request",
-            "content",
-            "snapshot",
-        ])
+        .args(["8", "./runner", "--publish", "snapshot"])
+        .args(SNAPSHOT)
         .output()
         .unwrap()
 }
@@ -278,14 +271,14 @@ fn atomic_edit(image: &Path, action: u8, path: &str, linux: bool) {
     let before = fs::read(image).unwrap();
     request(action, path, "/", true);
     let plan = fs::read_to_string("folder.plan").unwrap();
-    fs::write("folder.plan", format!("{plan}\nfault 2")).unwrap();
+    fixture("folder.plan", format!("{plan}\nfault 2"));
     native(image, "sample.txt", 21);
     if linux {
         volume(image, "sample.txt", 21);
     }
     storage::check_unpublished(&before, &fs::read(image).unwrap());
 
-    fs::write("folder.plan", plan).unwrap();
+    fixture("folder.plan", plan);
     native(image, "sample.txt", 0);
     let after = fs::read(image).unwrap();
     let payload = storage::DATA_START * 512;
@@ -297,7 +290,7 @@ fn atomic_edit(image: &Path, action: u8, path: &str, linux: bool) {
         .zip(after.chunks(512))
         .position(|(a, b)| a != b)
         .unwrap();
-    fs::write(image, &before).unwrap();
+    fixture(image, &before);
     storage::disk_vm(folder_vm("sample.txt"), image, 27, storage::fail_at(header));
     storage::check_visible(&before, &fs::read(image).unwrap());
     if linux {
@@ -309,13 +302,35 @@ fn atomic_edit(image: &Path, action: u8, path: &str, linux: bool) {
 }
 
 pub fn verify(linux: bool) {
+    let hosts = || [false, true].into_iter().filter(|h| !*h || linux);
     shared::verify();
     network::verify();
     let dir = format!("tree-{}.img", std::process::id());
     let image = Path::new(&dir);
     storage::init_tree(image);
-    fs::write("snapshot", []).unwrap();
-    fs::write("host.session", "QSESSION 1\ndirectory 5\n1 2 3 4").unwrap();
+    for path in ["game", "game/maps"] {
+        request(3, path, "/", true);
+        native(image, "folder.request", 0);
+    }
+    request(2, "game/maps/config", "/", true);
+    native(image, "config.data", 0);
+    fixture("assets.disk", "QSESSION 1\ndirectory disk\n1 2");
+    for host in hosts() {
+        assert_eq!(
+            disk(
+                image,
+                host,
+                &["assets.disk", "assets.gem", "assets.plan"],
+                0
+            ),
+            b"maps 00FF 42%\n"
+        );
+    }
+    println!("PASS C sector-crossing seeks on mounted chert");
+    fs::remove_file(image).unwrap();
+    storage::init_tree(image);
+    fixture("snapshot", []);
+    fixture("host.session", "QSESSION 1\ndirectory 5\n1 2 3 4");
     for path in [
         "Applications",
         "Applications/Example.gem",
@@ -334,9 +349,9 @@ pub fn verify(linux: bool) {
     }
     let app = "Applications/Example.gem";
     let policy = "../../compositions/document.plan";
-    fs::write("sample.txt", "scoped document").unwrap();
-    fs::write("empty.plan", "display console").unwrap();
-    for host in [false, true].into_iter().filter(|h| !*h || linux) {
+    fixture("sample.txt", "scoped document");
+    fixture("empty.plan", "display console");
+    for host in hosts() {
         let output = launch(image, host, app, policy, &["sample.txt"], 0);
         assert_eq!(
             output,
@@ -347,6 +362,93 @@ pub fn verify(linux: bool) {
         assert!(launch(image, host, "../Example.gem", policy, &[], 20).is_empty());
     }
     println!("PASS launch from chert with and without a scoped document");
+    for path in [
+        "ExampleC.gem",
+        "ExampleC.gem/assets",
+        "ExampleC.gem/assets/lib",
+    ] {
+        request(3, path, "/", true);
+        native(image, "sample.txt", 0);
+    }
+    let lib = "ExampleC.gem/assets/lib/module-1";
+    for path in [
+        "ExampleC.gem/main",
+        "ExampleC.gem/assets/lib/start",
+        "ExampleC.gem/assets/lib/module-0",
+        lib,
+    ] {
+        request(2, path, "/", true);
+        native(image, path, 0);
+    }
+    for (file, expected, status) in [
+        (lib, "Hello from C\n", 0),
+        ("greeting-v2.qmod", "Replacement library\n", 0),
+        // A duplicate app module leaves greeting unresolved without nesting another gem.
+        ("ExampleC.gem/assets/lib/module-0", "", 20),
+    ] {
+        if file != lib {
+            request(2, lib, "/", true);
+            native(image, file, 0);
+        }
+        for host in hosts() {
+            assert_eq!(
+                launch(image, host, "ExampleC.gem", "c.plan", &[], status),
+                expected.as_bytes()
+            );
+        }
+    }
+    request(7, "ExampleC.gem", "/", true);
+    native(image, "sample.txt", 0);
+    println!("PASS private library replacement from chert without changing the C app");
+    request(2, "tool", "/", true);
+    native(image, "arena.gem", 0);
+    request(2, "broken", "/", true);
+    native(image, "sample.txt", 0);
+    for host in hosts() {
+        assert!(
+            launch(
+                image,
+                host,
+                "Applications/Example.gem/main",
+                policy,
+                &["sample.txt"],
+                0
+            )
+            .ends_with(b"scoped document\n")
+        );
+        for (path, status) in [
+            ("tool", 0),
+            ("../tool", 20),
+            ("missing", 20),
+            ("broken", 20),
+        ] {
+            fixture(
+                "chert.session",
+                format!(
+                    "QSESSION 1\ndirectory disk\nexec Applications/Example.gem\nexec {path}\n@1 1 2\n@2 3 @2 2\n"
+                ),
+            );
+            let result = disk(
+                image,
+                host,
+                &["chert.session", policy, "sample.txt", "arena.plan"],
+                status,
+            );
+            if status == 0 {
+                assert_eq!(
+                    result,
+                    format!("{}scoped document\ns", super::BANNER).as_bytes()
+                )
+            } else {
+                assert!(result.is_empty())
+            }
+        }
+    }
+    for path in ["tool", "broken"] {
+        request(4, path, "/", true);
+        native(image, "sample.txt", 0);
+    }
+    println!("PASS chert raw executable, bundle, spawned child and invalid session preflight");
     request(3, "Applications/Example.gem/assets", "/", true);
     native(image, "sample.txt", 0);
     request(2, "Applications/Example.gem/assets/λ.txt", "/", true);
@@ -438,7 +540,7 @@ pub fn verify(linux: bool) {
         ("missing", false, 5, "", b"", 20, b""),
     ] {
         request(action, path, root, edit);
-        fs::write("content", data).unwrap();
+        fixture("content", data);
         let before = fs::read(image).unwrap();
         let got = native(image, "content", status);
         assert!(got == expected, "native {path} length {}", got.len());
@@ -458,7 +560,7 @@ pub fn verify(linux: bool) {
     request(3, "aborted", "Projects", true);
     let mut plan = fs::read_to_string("folder.plan").unwrap();
     plan.push_str("\nfault 2\n");
-    fs::write("folder.plan", plan).unwrap();
+    fixture("folder.plan", plan);
     let before = fs::read(image).unwrap();
     native(image, "content", 21);
     assert!(fs::read(image).unwrap() == before);
@@ -474,7 +576,7 @@ pub fn verify(linux: bool) {
         request(1, "private", "Projects-old", false);
         assert_eq!(volume(image, "content", 0), b"secret");
         request(2, "big", "Projects", true);
-        fs::write("content", &large).unwrap();
+        fixture("content", &large);
         volume(image, "content", 0);
         request(1, "big", "Projects", false);
         assert!(native(image, "content", 0) == large);
@@ -484,16 +586,16 @@ pub fn verify(linux: bool) {
     storage::init_tree(image);
     let mut data = vec![0x61; storage::layout::PAYLOAD];
     request(2, "full", "/", true);
-    fs::write("content", &data).unwrap();
+    fixture("content", &data);
     native(image, "content", 0);
     request(1, "full", "/", false);
     assert!(native(image, "content", 0) == data);
-    println!("PASS native full 128 KiB document");
+    println!("PASS native full indexed volume document");
     request(2, "full", "/", true);
-    fs::write("content", b"this draft must not be published").unwrap();
+    fixture("content", b"this draft must not be published");
     let mut plan = fs::read_to_string("folder.plan").unwrap();
     plan.push_str("\nfault 2\n");
-    fs::write("folder.plan", plan).unwrap();
+    fixture("folder.plan", plan);
     let published = fs::read(image).unwrap();
     native(image, "content", 21);
     let failed = fs::read(image).unwrap();
@@ -505,7 +607,7 @@ pub fn verify(linux: bool) {
     let first = fs::read(image).unwrap();
     data[70_000] ^= 1;
     request(2, "full", "/", true);
-    fs::write("content", &data).unwrap();
+    fixture("content", &data);
     native(image, "content", 0);
     let second = fs::read(image).unwrap();
     let changed: Vec<_> = first
@@ -521,13 +623,13 @@ pub fn verify(linux: bool) {
     assert!(native(image, "content", 0) == data);
     let mut corrupt = second;
     corrupt[changed[0] * 512] ^= 1;
-    fs::write(image, corrupt).unwrap();
+    fixture(image, corrupt);
     data[70_000] ^= 1;
     assert!(native(image, "content", 0) == data);
     println!("PASS native fallback after corrupt allocated block");
-    fs::write(image, &first).unwrap();
+    fixture(image, &first);
     request(2, "full", "/", true);
-    fs::write("content", vec![0x88; data.len()]).unwrap();
+    fixture("content", vec![0x88; data.len()]);
     let free = storage::DATA_START + storage::layout::LIVE;
     storage::disk_vm(folder_vm("content"), image, 27, storage::fail_at(free + 7));
     let interrupted = fs::read(image).unwrap();
@@ -540,14 +642,6 @@ pub fn verify(linux: bool) {
     fs::remove_file(image).unwrap();
 
     request(5, "", "/", false);
-    let args = [
-        "host.session",
-        "folder.gem",
-        "folder.plan",
-        "folder.request",
-        "content",
-        "snapshot",
-    ];
     for bad in [
         &b"\x01"[..],
         b"\x01\x01\0\0a\x01\x01\0\0a",
@@ -555,12 +649,97 @@ pub fn verify(linux: bool) {
         b"\0\x02\0\0..",
         b"\0\x01\x05\0x",
     ] {
-        fs::write("snapshot", bad).unwrap();
-        super::checks::both(linux, &args, 20, "");
+        fixture("snapshot", bad);
+        super::checks::both(linux, &SNAPSHOT, 20, "");
         println!("PASS rejected malformed directory snapshot");
     }
-    fs::write("snapshot", []).unwrap();
-    fs::write("host.session", "QSESSION 1\ndirectory 5\n1 2 3 5").unwrap();
-    super::checks::both(linux, &args, 20, "");
+    fixture("snapshot", []);
+    fixture("host.session", "QSESSION 1\ndirectory 5\n1 2 3 5");
+    super::checks::both(linux, &SNAPSHOT, 20, "");
     println!("PASS denied raw directory snapshot");
+}
+
+pub(super) fn packed_demo() {
+    let dir = format!("archive-{}", std::process::id());
+    let source = format!("{dir}/source");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(format!("{source}/assets")).unwrap();
+    fs::copy("document.gem", format!("{source}/main")).unwrap();
+    fixture(format!("{source}/assets/message"), "from archive");
+    // Loading main must skip unrelated asset data.
+    fixture(format!("{source}/assets/large"), vec![7; 1536 * 1024]);
+    let app = format!("{dir}/Example.gem");
+    super::run(Command::new("./runner").args(["gem", "pack", &source, &app]));
+    // An invalid asset selector must never become a host document path.
+    fixture(format!("{dir}/--asset="), "host document");
+    let args = [
+        "run",
+        "../../../compositions/document.plan",
+        "Example.gem",
+        "--asset=",
+    ];
+    let rejected = crate::bundles::gem_at(Path::new(&dir), &args);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid asset path"));
+    let disk = Path::new(&dir).join("disk.img");
+    storage::init_tree(&disk);
+    request(2, "Example.gem", "/", true);
+    native(&disk, &app, 0);
+    request(8, "Example.gem", "/", false);
+    assert_eq!(
+        native(&disk, "folder.request", 0),
+        b"assets/\nassets/large\nassets/message\nmain\n"
+    );
+    let check_asset = |host, path: &str| {
+        let out = launch(
+            &disk,
+            host,
+            path,
+            crate::bundles::DOCUMENT,
+            &["--asset=message"],
+            0,
+        );
+        assert_eq!(out, format!("{}from archive\n", super::BANNER).as_bytes());
+    };
+    fixture(
+        "packed.session",
+        "QSESSION 1\ndirectory disk\nexec Example.gem\nexec Example.gem\n@1 1 2\n@2 1 2",
+    );
+    let parts = ["packed.session", crate::bundles::DOCUMENT, "document.txt"];
+    let expected = format!("{}hello quartz\n", super::BANNER).repeat(2);
+    for host in [false, true] {
+        assert_eq!(self::disk(&disk, host, &parts, 0), expected.as_bytes());
+        assert_eq!(apps(&disk, host, "/"), b"Example.gem\n");
+        check_asset(host, "Example.gem");
+    }
+    // Skip a sparse GiB before the actual application on a raw VirtIO disk.
+    use std::io::{Seek, SeekFrom};
+    let bytes = fs::read(&app).unwrap();
+    let mut raw = fs::File::create(&disk).unwrap();
+    let gap = 1u32 << 30;
+    raw.write_all(&bytes[..8]).unwrap();
+    raw.write_all(&(bytes.len() as u64 - 16 + 7 + gap as u64).to_le_bytes())
+        .unwrap();
+    raw.write_all(&[2, 1]).unwrap();
+    raw.write_all(&gap.to_le_bytes()).unwrap();
+    raw.write_all(b"A").unwrap();
+    raw.seek(SeekFrom::Current(gap as i64)).unwrap();
+    raw.write_all(&bytes[16..]).unwrap();
+    let len = raw.stream_position().unwrap();
+    raw.set_len(len.next_multiple_of(512)).unwrap();
+    drop(raw);
+    check_asset(false, "/");
+    println!("PASS native launch past a 1 GiB asset on a read-only chert volume");
+    profiles::verify(&dir);
+    fs::remove_dir_all(dir).unwrap();
+    println!("PASS single-file gem discovery and embedded asset from chert on both hosts");
+}
+
+pub(super) fn verify_repositories() {
+    fixture("sample.txt", "scoped document");
+    packages::verify_packed();
+    remote::verify();
+    packages::verify_source(true);
+    pipeline::verify();
 }

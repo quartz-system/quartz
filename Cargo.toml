@@ -7,3 +7,10 @@ publish = false
 [[bin]]
 name = "proof"
 path = "tools/proof.rs"
+
+[dependencies]
+libquartz = { path = "contracts/libquartz" }
+
+# Host recipe import only. Never linked into the OS or gems.
+tar = { version = "0.4.47", default-features = false }
+flate2 = "1"

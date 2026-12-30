@@ -1,0 +1,3 @@
+input document 1 read required
+save document 1 write required
+time clock 1 read optional

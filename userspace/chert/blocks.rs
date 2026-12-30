@@ -34,6 +34,9 @@ impl Index {
             let Some(entry) = layout::record(&mut rest, true) else {
                 return Some(None);
             };
+            if entry.header[0] == 3 {
+                return Some(None);
+            }
             let end = pos + entry.header.len() + entry.len;
             if end > out.len() {
                 return Some(None);
@@ -61,7 +64,7 @@ impl Index {
 
     // The on-disk checksum covers logical records. Verify in sector order
     // within each file, without allocating a reconstructed snapshot.
-    fn digest(&self, disk: &mut impl Disk) -> Option<Option<u32>> {
+    fn digest(&self, disk: &mut impl Disk, large: bool) -> Option<Option<u32>> {
         let mut rest = self.entries();
         if !layout::validate(rest, true) {
             return Some(None);
@@ -69,6 +72,10 @@ impl Index {
         let mut crc = !0;
         let mut seen = [false; POOL];
         while let Some(entry) = layout::record(&mut rest, true) {
+            if !entry.folder && (entry.header[0] == 3) != large {
+                return Some(None);
+            }
+            let sectors = entry.unit() / 512;
             crc = super::update(crc, entry.header);
             let mut left = entry.len;
             for pair in entry.data.as_chunks::<2>().0 {
@@ -77,30 +84,32 @@ impl Index {
                     return Some(None);
                 }
                 seen[id] = true;
-                let bytes = disk.read(SECTORS + id as u64)?;
-                let n = left.min(512);
-                crc = super::update(crc, &bytes[..n]);
-                left -= n;
+                for offset in 0..sectors.min(left.div_ceil(512)) {
+                    let bytes = disk.read(SECTORS + (id * sectors + offset) as u64)?;
+                    let n = left.min(512);
+                    crc = super::update(crc, &bytes[..n]);
+                    left -= n;
+                }
             }
         }
         Some(Some(!crc))
     }
 
-    pub(super) fn valid(&self, disk: &mut impl Disk) -> Option<bool> {
+    pub(super) fn valid(&self, disk: &mut impl Disk, large: bool) -> Option<bool> {
         if self.len == 0 {
             return Some(true);
         }
         let expected = self.bytes().get(..4);
         Some(
-            self.digest(disk)?
+            self.digest(disk, large)?
                 .is_some_and(|crc| expected == Some(&crc.to_le_bytes()[..])),
         )
     }
 
-    pub(super) fn from_entries(disk: &mut impl Disk, data: &[u8]) -> Option<Self> {
+    pub(super) fn from_entries(disk: &mut impl Disk, data: &[u8], large: bool) -> Option<Self> {
         let mut next = Self::new([0; LIMIT], 4);
         next.push(data)?;
-        let crc = next.digest(disk)??;
+        let crc = next.digest(disk, large)??;
         next.bytes[..4].copy_from_slice(&crc.to_le_bytes());
         Some(next)
     }

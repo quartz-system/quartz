@@ -1,0 +1,2 @@
+out terminal 1 write required
+time clock 1 read optional

@@ -1,63 +1,33 @@
-// Count canonical checkouts only. Never follow symlinks into mirrors or archives.
-use std::{fs, path::Path};
+mod count;
+use count::{lines, measure, report_size};
+use std::path::Path;
 
-fn lines(dir: &Path) -> usize {
-    let mut count = 0;
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            if !matches!(entry.file_name().to_str(), Some(".git" | "target")) {
-                count += lines(&path);
-            }
-        } else if kind.is_file()
-            && matches!(
-                path.extension().and_then(|ext| ext.to_str()),
-                Some(
-                    "rs" | "S"
-                        | "ld"
-                        | "toml"
-                        | "mica"
-                        | "plan"
-                        | "imports"
-                        | "session"
-                        | "c"
-                        | "h"
-                        | "html"
-                        | "css"
-                        | "js"
-                        | "yml"
-                        | "yaml"
-                )
-            )
-        {
-            let text = fs::read_to_string(&path).unwrap();
-            count += text.lines().filter(|line| !line.trim().is_empty()).count();
-        }
+pub fn report(root: &Path) {
+    let host = root.join("../quartz-framework");
+    let os = measure(root, false);
+    report_size("quartzOS", os);
+    let local = |paths: &[&str]| paths.iter().map(|p| lines(&root.join(p))).sum::<usize>();
+    let programming = local(&[
+        "userspace/c",
+        "userspace/posix",
+        "userspace/agate",
+        "userspace/linker",
+        "userspace/mica",
+    ]);
+    let graphics = local(&["desktop", "userspace/graphics"]);
+    let apps = local(&["applications"]);
+    let distribution = local(&["userspace/gem", "installer"]);
+    let tools = local(&["tools", "tests"]);
+    // All other canonical quartz code, including the root manifest, is system code.
+    let system = os - programming - graphics - apps - distribution - tools;
+    println!("System: {system}/11000");
+    println!("Programming: {programming}/8000");
+    println!("Graphics: {graphics}/7500");
+    println!("Applications: {apps}/6000");
+    println!("Gem manager and installer: {distribution}/4000");
+    println!("Tools and tests: {tools}/8500");
+    if host.exists() {
+        let framework = measure(&host, true);
+        report_size("quartz-framework", framework);
     }
-    count
-}
-
-pub fn check(root: &Path) {
-    let mut total = lines(root);
-    for name in [
-        "quartz-framework",
-        "depot",
-        "depot-web",
-        "recipes",
-        "website",
-        "fedora",
-    ] {
-        let sibling = root.join("..").join(name);
-        if sibling.is_dir() {
-            total += lines(&sibling);
-        }
-    }
-    let depth = root.join("../depth");
-    println!(
-        "Local sources: {total}/50000 nonblank lines. Depth: {} separate.",
-        lines(&depth)
-    );
-    assert!(total <= 50_000, "first-party source budget exceeded");
 }

@@ -1,5 +1,6 @@
 //! Optional external TLS provider. Build only the pinned source archive.
 use super::run;
+use crate::fixture;
 use std::{fs, path::Path, process::Command};
 
 pub fn configure(rust: &mut Command) {
@@ -46,7 +47,7 @@ pub fn configure(rust: &mut Command) {
         "-c",
     ]);
     if !dir.join("libbear-x64.a").exists() {
-        fs::write(dir.join("source.tgz"), archive).unwrap();
+        fixture(dir.join("source.tgz"), archive);
         run(Command::new("tar").current_dir(dir).args([
             "-xf",
             "source.tgz",

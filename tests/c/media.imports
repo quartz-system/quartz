@@ -1,0 +1,5 @@
+screen display 1 duplex required
+controls input 1 duplex required
+sound audio 1 write required
+time clock 1 read required
+out terminal 1 write required

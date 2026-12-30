@@ -1,31 +1,43 @@
+use crate::fixture;
 use std::{
-    fs,
     io::{Read, Write},
     net::TcpListener,
     time::Duration,
 };
 
+fn listener() -> (TcpListener, u16) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    (server, port)
+}
+
+fn accept(server: &TcpListener, seconds: u64) -> std::net::TcpStream {
+    let (socket, _) = server.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(seconds)))
+        .unwrap();
+    socket
+}
+
 pub fn verify() {
-    fs::write("double.session", "QSESSION 1\n1 2 & 1 2\n").unwrap();
+    fixture("double.session", "QSESSION 1\n1 2 & 1 2\n");
     let out = super::super::vm("double.session,tide.gem,../../compositions/tide.plan")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(41));
     println!("PASS conflicting Ethernet grants rejected before launch");
-    fs::write("a.message", "A").unwrap();
+    fixture("a.message", "A");
     exercise(b'B');
     exercise(b'X');
     for file in ["a.message", "b.message"] {
-        fs::write(file, "E").unwrap();
+        fixture(file, "E");
     }
-    fs::write("routes", [10, 0, 2, 2, 0, 80]).unwrap();
+    fixture("routes", [10, 0, 2, 2, 0, 80]);
     assert_eq!(boot().status.code(), Some(61));
     println!("PASS missing second route refused");
     grant_changes();
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = server.local_addr().unwrap().port();
-    let alternate = TcpListener::bind("127.0.0.1:0").unwrap();
-    let other = alternate.local_addr().unwrap().port();
+    let (server, port) = listener();
+    let (alternate, other) = listener();
     let worker = std::thread::spawn(move || {
         let mut jobs = Vec::new();
         for server in [&alternate, &server, &server, &server, &alternate, &server] {
@@ -50,14 +62,10 @@ pub fn verify() {
         .as_secs();
     channels(port, ["", ""], now, *b"AB", Some(other));
     worker.join().unwrap();
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let bulk = server.local_addr().unwrap().port();
+    let (server, bulk) = listener();
     let sender = std::thread::spawn(move || {
         for _ in 0..2 {
-            let (mut socket, _) = server.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            let mut socket = accept(&server, 5);
             let mut tag = [0];
             socket.read_exact(&mut tag).unwrap();
             let data: Vec<_> = (0..65536).map(|i| tag[0] ^ (i % 251) as u8).collect();
@@ -68,13 +76,8 @@ pub fn verify() {
     sender.join().unwrap();
     println!("PASS two 64 KiB streams drained through FIN with one delayed reader");
     uploads(now, 0, None);
-    if let Ok(pair) = std::env::var("QUARTZ_BENCH_TLS") {
-        let (origin, listener) = pair.split_once(',').unwrap();
-        uploads(
-            now,
-            origin.parse().unwrap(),
-            Some(listener.parse().unwrap()),
-        );
+    if let Some((origin, port)) = super::network::bench_tls() {
+        uploads(now, origin, Some(port));
     }
     if std::env::var_os("QUARTZ_BEARSSL").is_none() {
         channels(port, ["localhost", "localhost"], now, *b"FF", None);
@@ -90,17 +93,14 @@ pub fn verify() {
     }
 }
 fn exercise(second: u8) {
-    fs::write("b.message", [second]).unwrap();
+    fixture("b.message", [second]);
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let [hi, lo] = server.local_addr().unwrap().port().to_be_bytes();
-    fs::write("routes", [10, 0, 2, 2, hi, lo].repeat(2)).unwrap();
+    fixture("routes", [10, 0, 2, 2, hi, lo].repeat(2));
     let worker = std::thread::spawn(move || {
         let mut clients = Vec::new();
         for _ in 0..2 {
-            let (mut socket, _) = server.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(4)))
-                .unwrap();
+            let mut socket = accept(&server, 4);
             let mut tag = [0];
             socket.read_exact(&mut tag).unwrap();
             clients.push((tag, socket));
@@ -157,12 +157,7 @@ fn launch(gem: &str, seconds: u16) -> std::process::Output {
             .replace("../../compositions/right.plan", "timed-right.plan");
     }
     super::super::vm_console(&parts, "stdio", &seconds.to_string())
-        .args([
-            "-netdev",
-            "user,id=wire,ipv6=off",
-            "-device",
-            "virtio-net-pci,netdev=wire,disable-legacy=on",
-        ])
+        .args(super::network::WIRE)
         .output()
         .unwrap()
 }
@@ -191,7 +186,7 @@ fn channels(port: u16, names: [&str; 2], now: u64, expected: [u8; 2], alternate:
             routes.extend([0; 254]);
         }
     }
-    fs::write("routes", routes).unwrap();
+    fixture("routes", routes);
     let idle = if expected == *b"TT" {
         std::env::var("QUARTZ_TLS_IDLE_SECONDS")
             .map(|v| v.parse::<u8>().expect("idle seconds 18..255"))
@@ -200,12 +195,11 @@ fn channels(port: u16, names: [&str; 2], now: u64, expected: [u8; 2], alternate:
     } else {
         0
     };
-    fs::write(
+    fixture(
         "a.message",
         [expected[0], idle.max(alternate.is_some() as u8)],
-    )
-    .unwrap();
-    fs::write("b.message", [expected[1], idle]).unwrap();
+    );
+    fixture("b.message", [expected[1], idle]);
     let mut out = launch("channels", u16::from(idle) + 24);
     out.stdout.sort();
     assert!(
@@ -227,18 +221,12 @@ fn grant_changes() {
     change[5..9].copy_from_slice(&[10, 0, 2, 2]);
     change[9..11].copy_from_slice(&server.local_addr().unwrap().port().to_be_bytes());
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = server.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let mut stream = accept(&server, 5);
         let mut byte = [0];
         stream.read_exact(&mut byte).unwrap();
         stream.write_all(&byte).unwrap();
         for i in 0..32 {
-            let (mut short, _) = server.accept().unwrap();
-            short
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            let mut short = accept(&server, 5);
             short.read_exact(&mut byte).unwrap();
             assert_eq!(byte, [i]);
             short.write_all(&byte).unwrap();
@@ -252,37 +240,28 @@ fn grant_changes() {
         stream.write_all(&byte).unwrap();
         assert_eq!(stream.read(&mut byte).unwrap(), 0);
     });
-    fs::write(
+    fixture(
         "control.plan",
         "clock monotonic\nnic ethernet\nroutes 1\nleft link 1\nleft-out link 2\ngrants serial\n",
-    )
-    .unwrap();
-    fs::write("control.session", "QSESSION 1\n1 2 3 & 4 5 6\n").unwrap();
-    fs::write(
+    );
+    fixture("control.session", "QSESSION 1\n1 2 3 & 4 5 6\n");
+    fixture(
         "timed.plan",
         "send link 1\nreceive link 2\nmessage 1\ndisplay console\ntime monotonic\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    fixture(
         "timed-right.plan",
         "send link 3\nreceive link 4\nmessage 1\ndisplay console\ntime monotonic\n",
-    )
-    .unwrap();
-    fs::write("a.message", "G").unwrap();
-    fs::write("routes", b"QNG2\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+    );
+    fixture("a.message", "G");
+    fixture("routes", b"QNG2\0\0\0\0\0\0\0\0\0\0\0\0");
     let parts = concat!(
         "control.session,tide-stream.gem,control.plan,routes,",
         "channels.gem,timed.plan,a.message"
     );
     let mut guest = super::super::vm_console(parts, "file:/dev/stdout", "42")
-        .args([
-            "-serial",
-            "stdio",
-            "-netdev",
-            "user,id=wire,ipv6=off",
-            "-device",
-            "virtio-net-pci,netdev=wire,disable-legacy=on",
-        ])
+        .args(["-serial", "stdio"])
+        .args(super::network::WIRE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

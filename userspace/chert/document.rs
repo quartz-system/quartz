@@ -15,13 +15,7 @@ pub(crate) struct Draft<'a> {
 
 impl<'a> Draft<'a> {
     pub fn new(bytes: &'a mut [u8], directory: bool, indexed: bool) -> Self {
-        let limit = if directory && !indexed {
-            bytes.len()
-        } else if indexed {
-            layout::META - 4
-        } else {
-            layout::META
-        };
+        let limit = if directory { bytes.len() } else { layout::META };
         Self {
             bytes: &mut bytes[..limit],
             len: 0,
@@ -63,6 +57,27 @@ impl<'a> Draft<'a> {
             return code;
         }
         data.len() as i32
+    }
+
+    // Continue a sealed file batch. Readers keep the original snapshot.
+    pub fn replace_next(&mut self, path: &str) -> Result<(), i32> {
+        if !self.sealed || self.entry.is_none() {
+            return Err(libquartz::DENIED);
+        }
+        if let Some(file) = layout::find(&self.bytes[..self.len], path, self.indexed) {
+            let start = file.header.as_ptr() as usize - self.bytes.as_ptr() as usize;
+            let end = start + file.header.len() + file.data.len();
+            self.bytes.copy_within(end..self.len, start);
+            self.len -= end - start;
+        }
+        self.writer = None;
+        self.entry = None;
+        self.sealed = false;
+        Ok(())
+    }
+
+    pub fn staged(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 
     pub fn begin_file(&mut self, name_len: usize, writer: Option<Writer<'a>>) {

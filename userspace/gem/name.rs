@@ -75,3 +75,17 @@ pub fn asset(path: &str) -> bool {
         && !path.chars().any(char::is_control)
         && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
 }
+
+// A directory may keep the executable and its private modules in separate assets.
+pub fn modules(main: &[u8]) -> Option<core::str::Lines<'_>> {
+    let list = core::str::from_utf8(main.strip_prefix(b"QLINK 1\n")?).ok()?;
+    let names = list.lines();
+    if !(1..=8).contains(&names.clone().count())
+        || !names
+            .clone()
+            .all(|key| key.starts_with("lib/") && asset(key))
+    {
+        return None;
+    }
+    Some(names)
+}

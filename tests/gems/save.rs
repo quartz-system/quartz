@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+mod panic;
+
 use libquartz::{BLOCK, DENIED, FULL, GONE, Launch};
 
 #[unsafe(no_mangle)]
@@ -60,11 +62,4 @@ pub extern "C" fn start(env: &Launch) -> ! {
 
 fn fault() -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop()
-    }
 }

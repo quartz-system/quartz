@@ -1,9 +1,11 @@
 //! Only the disk image crosses the boundary between QEMU boots.
 #[path = "../userspace/chert/layout.rs"]
 pub(super) mod layout;
+#[cfg_attr(not(test), allow(dead_code))] // The proof builder only formats large disks.
 #[path = "../userspace/chert/store.rs"]
 mod store;
 use super::vm;
+use crate::fixture;
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 use store::{Disk, LIMIT, Sector, Store};
 
@@ -22,6 +24,21 @@ fn blank(directory: bool) -> Vec<u8> {
     image[..512].copy_from_slice(&marker);
     image[512..1024].copy_from_slice(&root);
     image
+}
+
+pub(super) const LARGE_BYTES: u64 = store::LARGE_SECTORS * 512;
+pub(super) fn init_large(path: &Path) {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    f.set_len(store::LARGE_SECTORS * 512).unwrap();
+    for block in store::initial_large() {
+        f.write_all(&block).unwrap();
+    }
+    f.sync_all().unwrap();
 }
 
 pub(super) fn init_tree(path: &Path) {
@@ -44,11 +61,10 @@ fn boot(image: &Path, rows: &str, input: &str, code: i32) -> Vec<u8> {
 }
 
 fn boot_with(image: &Path, rows: &str, input: &str, code: i32, filter: &str) -> Vec<u8> {
-    fs::write(
+    fixture(
         "disk.session",
         format!("QSESSION 1\ndocument disk\n{rows}\n"),
-    )
-    .unwrap();
+    );
     let cmd = vm(&format!(
         "disk.session,save.gem,../../compositions/save.plan,{input},relay.gem,../../compositions/show.plan,edit-disk.plan,fault-mode"
     ));
@@ -90,8 +106,8 @@ pub(super) fn disk_output(
 }
 
 pub fn run(root: &Path, args: &[String]) {
-    fs::write("edit-disk.plan", "source 1\ntarget replace\nmode 2").unwrap();
-    fs::write("fault-mode", "fault").unwrap();
+    fixture("edit-disk.plan", "source 1\ntarget replace\nmode 2");
+    fixture("fault-mode", "fault");
     match args {
         [] => verify(),
         [op, path] if op == "init" => create(&root.join(path), &blank(false)),
@@ -128,12 +144,12 @@ impl Model {
 pub(super) fn upgrade(source: &Path, destination: &Path) {
     let input = fs::File::open(source).expect("open source tree");
     input.try_lock_shared().expect("source in use");
-    assert_eq!(
-        input.metadata().unwrap().len(),
-        store::SECTORS * 512,
-        "expected an inline tree image"
+    let len = input.metadata().unwrap().len();
+    assert!(
+        len == store::SECTORS * 512 || len == store::OLD_TREE_SECTORS * 512,
+        "expected an inline or legacy indexed tree"
     );
-    let mut media = vec![0; DATA_START * 512];
+    let mut media = vec![0; len as usize];
     std::io::Read::read_exact(&mut &input, &mut media).unwrap();
     let mut original = vec![0; layout::SNAPSHOT];
     let (_, len) =
@@ -223,6 +239,7 @@ pub(super) fn check_allocator(first: &[u8]) {
     // One edit spans many sectors, the index and both flush barriers.
     next.copy_from_slice(original);
     next[start..start + 32 * 512].fill(0xfa);
+    let writes = 32 + (count + 4).div_ceil(512) + 3;
     for cut in 0.. {
         disk.media.copy_from_slice(first);
         disk.pending.copy_from_slice(first);
@@ -232,14 +249,14 @@ pub(super) fn check_allocator(first: &[u8]) {
         let (_, n) = Store::open(&mut disk, true, &mut recovered).unwrap();
         assert!(&recovered[..n] == if saved { &next[..] } else { original });
         if saved {
-            assert_eq!(cut, 37);
+            assert_eq!(cut, writes);
             println!(
                 "PASS recovery at {} allocation and publication boundaries",
                 cut + 1
             );
             break;
         }
-        assert!(cut < 37);
+        assert!(cut < writes);
     }
 }
 
@@ -262,11 +279,10 @@ fn interruptions(media: &[u8], old: &[u8]) {
 }
 
 pub(super) fn fail_at(sector: usize) -> &'static str {
-    fs::write(
+    fixture(
         "fault.ini",
         format!("[inject-error]\nevent = \"write_aio\"\nerrno = \"5\"\nsector = \"{sector}\"\n"),
-    )
-    .unwrap();
+    );
 
     "blkdebug:fault.ini:"
 }
@@ -277,11 +293,11 @@ fn verify() {
     create(image, &blank(false));
     let input = "replacement";
     let old = b"saved in quartz\n";
-    fs::write(input, old).unwrap();
+    fixture(input, old);
     boot(image, WRITE, input, 0);
     let first = fs::read(image).unwrap();
     let new: Vec<u8> = (0..LIMIT).map(|i| i as u8).collect();
-    fs::write(input, &new).unwrap();
+    fixture(input, &new);
     assert_eq!(boot(image, READ, input, 0), old);
     println!("PASS native cold boot recovered saved document");
     boot(image, "1 6 3 7", input, 21);
@@ -298,14 +314,14 @@ fn verify() {
     }
     boot(image, WRITE, input, 0);
     let second = fs::read(image).unwrap();
-    fs::write(input, "").unwrap();
+    fixture(input, "");
     assert_eq!(boot(image, READ, input, 0), new);
     println!("PASS native full binary revision");
     interruptions(&second, &new);
     for (name, index) in [("payload", 1024), ("header", 520)] {
         let mut damaged = second.clone();
         damaged[index] ^= 1;
-        fs::write(image, damaged).unwrap();
+        fixture(image, damaged);
         assert_eq!(boot(image, READ, input, 0), old);
         println!("PASS native fallback after damaged {name}");
     }
@@ -320,10 +336,59 @@ fn verify() {
         ("unknown format", vec![0; second.len()]),
         ("undersized disk", vec![0; 512]),
     ] {
-        fs::write(image, &bytes).unwrap();
+        fixture(image, &bytes);
         boot(image, WRITE, input, 28);
         assert_eq!(fs::read(image).unwrap(), bytes);
         println!("PASS native refused {name}");
     }
     fs::remove_file(image).unwrap();
+}
+
+#[test]
+fn lazy_payload() {
+    #[derive(Default)]
+    struct Sparse(std::collections::BTreeMap<u64, Sector>, usize);
+    impl Disk for Sparse {
+        fn sectors(&self) -> u64 {
+            store::LARGE_SECTORS
+        }
+        fn read(&mut self, n: u64) -> Option<Sector> {
+            if (store::SECTORS..store::SECTORS + 2 * (layout::LIVE * layout::CLUSTER) as u64)
+                .contains(&n)
+            {
+                self.1 += 1;
+            }
+            Some(self.0.get(&n).copied().unwrap_or([0; 512]))
+        }
+        fn write(&mut self, n: u64, s: &Sector) -> Option<()> {
+            self.0.insert(n, *s);
+            Some(())
+        }
+        fn flush(&mut self) -> Option<()> {
+            Some(())
+        }
+    }
+    let mut disk = Sparse::default();
+    for (i, s) in store::initial_large().iter().enumerate() {
+        disk.write(i as u64, s).unwrap();
+    }
+    let mut root = [0; LIMIT];
+    let (mut volume, _) = Store::mount(&mut disk, true, &mut root).unwrap();
+    let n = store::SECTORS;
+    store::payload(&mut disk, n, Some(&[7; 512]), true).unwrap();
+    let index = b"\x03\x01\x00\x02\0\0a\0\0";
+    volume.publish(&mut disk, index).unwrap();
+    let (_, len) = Store::mount(&mut disk, true, &mut root).unwrap();
+    assert_eq!(&root[..len], index);
+    assert_eq!(disk.1, 0);
+    assert_eq!(store::payload(&mut disk, n, None, true), Some([7; 512]));
+    assert_eq!(disk.1, 1);
+    disk.write(n, &[8; 512]).unwrap();
+    assert!(store::payload(&mut disk, n, None, true).is_none());
+    // The only written index page belongs to the new revision.
+    let page = *disk.0.keys().next_back().unwrap();
+    disk.write(page, &[0; 512]).unwrap();
+    let (_, len) = Store::mount(&mut disk, true, &mut root).unwrap();
+    assert_eq!(len, 0);
+    assert_eq!(disk.1, 2);
 }

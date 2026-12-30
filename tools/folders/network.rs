@@ -137,11 +137,8 @@ impl Guest {
                     "virtio-serial-pci,disable-legacy=on",
                     "-device",
                     "virtserialport,nr=1,chardev=reply",
-                    "-netdev",
-                    "user,id=wire,ipv6=off",
-                    "-device",
-                    "virtio-net-pci,netdev=wire,disable-legacy=on",
                 ])
+                .args(WIRE)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
@@ -566,13 +563,10 @@ fn check_overlap(rounds: u8, chunk: usize, paced: bool) {
         io::{BufRead, BufReader},
         net::TcpListener,
     };
-    let mut port = 0;
-    let mut tls = None;
-    if !paced && let Ok(pair) = std::env::var("QUARTZ_BENCH_TLS") {
-        let (backend, frontend) = pair.split_once(',').expect("origin,tls");
-        port = backend.parse::<u16>().unwrap();
-        tls = Some(frontend.parse::<u16>().unwrap());
-    }
+    let (port, tls) = match if paced { None } else { bench_tls() } {
+        Some((origin, port)) => (origin, Some(port)),
+        None => (0, None),
+    };
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let origin = match tls {
         Some(port) => format!("https://localhost:{port}"),
@@ -598,10 +592,10 @@ fn check_overlap(rounds: u8, chunk: usize, paced: bool) {
     }
     let dir = std::path::Path::new("mixed");
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("routes"), routes).unwrap();
+    crate::fixture(dir.join("routes"), routes);
     for name in ["left", "right"] {
         std::fs::copy("channels.gem", dir.join(format!("{name}.gem"))).unwrap();
-        std::fs::write(dir.join(format!("{name}.message")), [b'M', rounds]).unwrap();
+        crate::fixture(dir.join(format!("{name}.message")), [b'M', rounds]);
     }
     let stall = !paced && std::env::var_os("QUARTZ_BENCH_STALL").is_some();
     let (paused, wait) = sync_channel(1);
@@ -774,3 +768,16 @@ fn redirect_scope() {
     assert!(redirect(from, file, None).is_err());
     assert_eq!(redirect(from, file, Some("files.test")).unwrap(), file);
 }
+
+pub(super) fn bench_tls() -> Option<(u16, u16)> {
+    let pair = std::env::var("QUARTZ_BENCH_TLS").ok()?;
+    let (origin, port) = pair.split_once(',').expect("origin,tls");
+    Some((origin.parse().unwrap(), port.parse().unwrap()))
+}
+
+pub(super) const WIRE: [&str; 4] = [
+    "-netdev",
+    "user,id=wire,ipv6=off",
+    "-device",
+    "virtio-net-pci,netdev=wire,disable-legacy=on",
+];

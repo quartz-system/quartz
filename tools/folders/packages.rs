@@ -1,19 +1,31 @@
 //! Drive the same scoped directory operations as the file commands.
 use super::{folder_output, request, storage};
+use crate::{
+    bundles::{DOCUMENT, gem, gem_at},
+    fixture,
+};
 use std::{fs, io, path::Path};
 
 #[path = "../../userspace/linker/image.rs"]
 #[allow(dead_code)] // The build tool checks images without executing them.
-mod image;
+pub(crate) mod image;
 #[path = "../../userspace/gem/manage.rs"]
-mod manage;
+pub(crate) mod manage;
 pub(crate) use manage::{admin, build};
 pub(crate) use manage::{digest::digest as hash, manifest, trust::Scratch as Temp};
 #[path = "../../userspace/gem/name.rs"]
-mod name;
+pub(crate) mod name;
 use image::{Image, MAX_GEM};
+use storage::layout;
+#[path = "../../userspace/chert/archive.rs"]
+pub(crate) mod archive;
 use manage::Files;
+#[path = "../../userspace/composition/imports.rs"]
+#[allow(dead_code)] // Builders validate the contract without assigning bindings.
+pub(crate) mod imports;
+#[derive(Debug)]
 pub enum Error {
+    Incompatible,
     Image,
     Contract,
 }
@@ -53,6 +65,12 @@ impl Root<'_> {
 
 impl manage::Files for Root<'_> {
     const LIMIT: usize = storage::layout::PAYLOAD - 512; // reserve one sector for current
+    fn is_file(&self, app: &str) -> io::Result<bool> {
+        Ok(self
+            .op(5, "", "folder.request")?
+            .split(|b| *b == b'\n')
+            .any(|n| n == app.as_bytes()))
+    }
     fn exists(&self, app: &str) -> io::Result<bool> {
         let listing = self.op(5, "", "folder.request")?;
         Ok(listing
@@ -129,10 +147,15 @@ pub(super) fn verify(image: &Path, linux: bool) {
         change(image, host, "Applications", op, &args, Path::new("."))
     };
     let path = "Applications/Example.gem";
-    let doc = "../../compositions/document.plan";
+    let doc = DOCUMENT;
     let join = "../../compositions/join.plan";
     let show = || launch(image, false, path, doc, &["sample.txt"], 0);
-    let combine = || launch(image, false, path, join, &["sample.txt", "sample.txt"], 0);
+    let combine = |at: &str| {
+        assert_eq!(
+            launch(image, false, at, join, &["sample.txt", "sample.txt"], 0),
+            b"scoped documentscoped document"
+        )
+    };
     assert!(change_app(false, "install", &["one", "sample.txt"]).is_err());
     assert!(apps(image, false, "Applications").is_empty());
     change_app(false, "install", &["one", "document.gem"]).unwrap();
@@ -146,34 +169,24 @@ pub(super) fn verify(image: &Path, linux: bool) {
     assert_eq!(first, show());
     println!("PASS hidden installation, collision and invalid update");
     change_app(linux, "update", &["two", "join.gem"]).unwrap();
-    assert_eq!(combine(), b"scoped documentscoped document");
+    combine(path);
     change_app(false, "rollback", &[]).unwrap();
     assert_eq!(first, show());
     if linux {
         assert_eq!(first, launch(image, true, path, doc, &["sample.txt"], 0));
     }
-    fs::write("sample.txt", "two\none\n").unwrap();
+    fixture("sample.txt", "two\none\n");
     atomic_edit(image, 2, "Applications/Example.gem/current", linux);
-    fs::write("sample.txt", "scoped document").unwrap();
-    assert_eq!(combine(), b"scoped documentscoped document");
+    fixture("sample.txt", "scoped document");
+    combine(path);
     println!("PASS interrupted selection, update and rollback across boots");
     request(2, "Example.gem/one/main", "Applications", true);
     native(image, "sample.txt", 0);
     assert!(change_app(false, "rollback", &[]).is_err());
-    assert_eq!(combine(), b"scoped documentscoped document");
+    combine(path);
     request(6, "Applications/Example.gem\0Portable.gem", "/", true);
     native(image, "sample.txt", 0);
-    assert_eq!(
-        launch(
-            image,
-            false,
-            "Portable.gem",
-            join,
-            &["sample.txt", "sample.txt"],
-            0
-        ),
-        b"scoped documentscoped document"
-    );
+    combine("Portable.gem");
     assert!(apps(image, false, "Applications").is_empty());
     println!("PASS damaged rollback refusal and portable managed bundle");
     verify_repo(image, linux);
@@ -187,6 +200,14 @@ pub(super) fn verify(image: &Path, linux: bool) {
 
 use manage::trust::{CATALOG, RELEASE, Scratch, TOOL};
 
+fn keypair(path: &Path) {
+    crate::run(
+        std::process::Command::new(TOOL)
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "demo", "-f"])
+            .arg(path),
+    );
+}
+
 fn sign(key: &Path, path: &Path, scope: &str) {
     let output = std::process::Command::new(TOOL)
         .args(["-q", "-Y", "sign", "-n", scope, "-f"])
@@ -195,7 +216,7 @@ fn sign(key: &Path, path: &Path, scope: &str) {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    fs::write(path.with_extension("sig"), output.stdout).unwrap();
+    fixture(path.with_extension("sig"), output.stdout);
 }
 
 // The demo creates only disposable keys. Never add one to a real trust policy.
@@ -216,24 +237,18 @@ pub(super) fn signed_example(root: &Path, source: bool) -> Scratch {
         ("repository:local,repository:mirror", "repository"),
     ] {
         let key = keys.0.join(id);
-        let status = std::process::Command::new(TOOL)
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", "demo", "-f"])
-            .arg(&key)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        keypair(&key);
         let public = fs::read_to_string(key.with_extension("pub")).unwrap();
         signers.push_str(&format!("{role} {public}"));
     }
-    fs::write(policy.join("signers"), signers).unwrap();
+    fixture(policy.join("signers"), signers);
     let now = manage::history::now().unwrap();
     let kind = if source { "source" } else { "repo" };
     let mut catalog = format!("{kind} 2 local 2 {now} {}\n", now + 604800);
-    fs::write(
+    fixture(
         root.join("channels"),
         "stable quartz document 1\nstable quartz document 2\n",
-    )
-    .unwrap();
+    );
     for version in ["1", "2"] {
         let dir = root.join("quartz/document").join(version);
         for section in ["source", "docs", "assets"] {
@@ -251,19 +266,22 @@ pub(super) fn signed_example(root: &Path, source: bool) -> Scratch {
             dir.join("source/libquartz.rs"),
         )
         .unwrap();
-        fs::write(
+        fixture(
             dir.join("source/build"),
-            build::profile("document").unwrap(),
-        )
-        .unwrap();
+            build::record("rust", "document").unwrap(),
+        );
         fs::copy("document.gem", dir.join("main")).unwrap();
-        fs::write(dir.join("LICENSE"), "SPDX-License-Identifier: MIT\n").unwrap();
-        fs::write(
+        fixture(dir.join("LICENSE"), "SPDX-License-Identifier: MIT\n");
+        fixture(
             dir.join("assets/sample.txt"),
             format!("Welcome to release {version}.\n"),
-        )
-        .unwrap();
-        fs::write(dir.join("docs/index.md"),format!("# Document {version}\n\nGive this gem one document named input and a terminal named display. It prints the input and checks that it cannot open a sibling. Try assets/sample.txt.\n")).unwrap();
+        );
+        fixture(
+            dir.join("docs/index.md"),
+            format!(
+                "# Document {version}\n\nGive this gem one document named input and a terminal named display. It prints the input and checks that it cannot open a sibling. Try assets/sample.txt.\n"
+            ),
+        );
         manifest(&[
             dir.to_str().unwrap().into(),
             "quartz".into(),
@@ -279,7 +297,7 @@ pub(super) fn signed_example(root: &Path, source: bool) -> Scratch {
         let hash = manage::digest::digest(&fs::read(dir.join("manifest")).unwrap());
         catalog.push_str(&format!("stable quartz document {version} {hash}\n"));
     }
-    fs::write(root.join("catalog"), catalog).unwrap();
+    fixture(root.join("catalog"), catalog);
     sign(&keys.0.join("repository"), &root.join("catalog"), CATALOG);
     keys
 }
@@ -294,20 +312,10 @@ fn verify_maintenance() {
     let key = keys.0.join("repository");
     let catalog = root.join("catalog");
     let audit = || admin::run("audit", &[dir, "--trust", trust].map(str::to_owned));
+    let key_path = key.to_str().unwrap();
     let publish = |n: &str| {
-        admin::run(
-            "publish",
-            &[
-                dir,
-                "repo",
-                "local",
-                n,
-                key.to_str().unwrap(),
-                "--trust",
-                trust,
-            ]
-            .map(str::to_owned),
-        )
+        let args = [dir, "repo", "local", n, key_path, "--trust", trust];
+        admin::run("publish", &args.map(str::to_owned))
     };
     audit().unwrap();
     audit().unwrap();
@@ -320,11 +328,10 @@ fn verify_maintenance() {
         (1, now, now + 120, "replay"),
         (2, now, now + 120, "conflicting"),
     ] {
-        fs::write(
+        fixture(
             &catalog,
             format!("repo 2 local {generation} {start} {end}\n{rows}"),
-        )
-        .unwrap();
+        );
         sign(&key, &catalog, CATALOG);
         assert!(audit().unwrap_err().to_string().contains(reason));
     }
@@ -336,14 +343,7 @@ fn verify_maintenance() {
     println!("PASS catalog expiry, future issue, replay, conflict and renewal");
 
     let replacement = keys.0.join("next");
-    assert!(
-        std::process::Command::new(TOOL)
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&replacement)
-            .status()
-            .unwrap()
-            .success()
-    );
+    keypair(&replacement);
     let public = replacement.with_extension("pub");
     let rotate = || {
         admin::run(
@@ -370,14 +370,25 @@ fn verify_maintenance() {
     );
 }
 
-fn verify_source(linux: bool) {
+fn book(image: &Path, host: bool, input: &str, code: i32) -> Vec<u8> {
+    super::launch(
+        image,
+        host,
+        "Applications/Book.gem",
+        DOCUMENT,
+        &[input],
+        code,
+    )
+}
+
+pub(super) fn verify_source(linux: bool) {
     let temp = Scratch::new().unwrap();
     let repo = temp.0.join("src");
     let keys = signed_example(&repo, true);
     let catalog = repo.join("catalog");
     let full = fs::read_to_string(&catalog).unwrap();
     let publish = |text: &str| {
-        fs::write(&catalog, text).unwrap();
+        fixture(&catalog, text);
         sign(&keys.0.join("repository"), &catalog, CATALOG);
     };
     publish(
@@ -401,8 +412,8 @@ fn verify_source(linux: bool) {
     assert!(call("install-from", &["src", "mirror/stable", "quartz/document"]).is_err());
     call("install-from", &install).unwrap();
     let read = || {
-        request(1, "Book.gem/current", "Applications", false);
-        super::native(&image, "sample.txt", 0)
+        request(1, ".track-Book.gem", "Applications", false);
+        super::native(&image, "sample.txt", 0)[64..].to_vec()
     };
     assert_eq!(read(), b"1\n@bundle\n@source local stable\n");
     publish(&full.replace("source 2 local", "repo 2 local"));
@@ -418,24 +429,20 @@ fn verify_source(linux: bool) {
     publish(&full);
     let code = repo.join("quartz/document/2/source/document.rs");
     let original = fs::read(&code).unwrap();
-    fs::write(&code, "bad").unwrap();
+    fixture(&code, "bad");
     assert!(call("sync", &["src"]).is_err());
     assert_eq!(read(), b"1\n@bundle\n@source local stable\n");
-    fs::write(code, original).unwrap();
+    fixture(code, original);
     if Path::new("../../../depot/main.rs").exists() {
         let store = temp.0.join("store");
         let policy = temp.0.join("src.trust");
-        admin::run(
-            "promote",
-            &[
-                repo.to_str().unwrap(),
-                store.to_str().unwrap(),
-                "--trust",
-                policy.to_str().unwrap(),
-            ]
-            .map(str::to_owned),
-        )
-        .unwrap();
+        let paths = [
+            repo.as_path(),
+            store.as_path(),
+            Path::new("--trust"),
+            &policy,
+        ];
+        admin::run("promote", &paths.map(|p| p.to_str().unwrap().to_owned())).unwrap();
         let server = super::pipeline::start(&store).unwrap();
         call("sync", &[&server.1]).unwrap();
         println!("PASS isolated source update from depot to chert");
@@ -443,34 +450,21 @@ fn verify_source(linux: bool) {
         call("sync", &["src"]).unwrap();
     }
     call("verify", &[]).unwrap();
-    assert_eq!(read(), b"2\n1\n@bundle\n@source local stable\n");
-    assert!(
-        super::launch(
-            &image,
-            false,
-            "Applications/Book.gem",
-            "../../compositions/document.plan",
-            &["--asset=sample.txt"],
-            0
-        )
-        .ends_with(b"Welcome to release 2.\n\n")
-    );
+    assert_eq!(read(), b"2\n@bundle\n@source local stable\n");
+    assert!(book(&image, false, "--asset=sample.txt", 0).ends_with(b"Welcome to release 2.\n\n"));
     println!("PASS source-only install, failed sync recovery and native launch");
     if linux {
         let apps = temp.0.join("Applications");
         fs::create_dir(&apps).unwrap();
-        assert!(
-            std::process::Command::new(fs::canonicalize("./runner").unwrap())
-                .current_dir(&temp.0)
-                .args(["gem", "install-from", "Applications", "Book.gem"])
-                .args(install)
-                .args(["--trust", "src.trust"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        let args = [
+            &["install-from", "Applications", "Book.gem"][..],
+            &install,
+            &["--trust", "src.trust"],
+        ]
+        .concat();
+        assert!(gem_at(&temp.0, &args).status.success());
         assert_eq!(
-            fs::read(apps.join("Book.gem/2/main")).unwrap(),
+            packed_main(&apps.join("Book.gem")),
             fs::read("document.gem").unwrap()
         );
         println!("PASS Linux source install without a repository executable");
@@ -483,16 +477,6 @@ fn verify_repo(image: &Path, linux: bool) {
     let keys = signed_example(root, false);
     let policy = format!("{local}.trust");
     let source = format!("{local}/quartz/document/1");
-    let asset = |host, key: &str, code| {
-        super::launch(
-            image,
-            host,
-            "Applications/Book.gem",
-            "../../compositions/document.plan",
-            &[key],
-            code,
-        )
-    };
     let call = |host, op, tail: &[&str]| {
         let mut args = vec!["Book.gem".to_owned()];
         args.extend(tail.iter().map(|s| s.to_string()));
@@ -510,12 +494,12 @@ fn verify_repo(image: &Path, linux: bool) {
     assert!(call(false, "install", &["1", &source]).is_err());
     sign(&keys.0.join("publisher"), &manifest, CATALOG);
     assert!(call(false, "install", &["1", &source]).is_err());
-    fs::write(&signature, original).unwrap();
+    fixture(&signature, original);
     call(false, "install", &["1", &source]).unwrap();
     call(false, "verify", &[]).unwrap();
     let args = [
         "Applications/Book.gem",
-        "../../compositions/document.plan",
+        DOCUMENT,
         "quartz/document",
         &policy,
         "--asset=sample.txt",
@@ -528,8 +512,8 @@ fn verify_repo(image: &Path, linux: bool) {
     );
     println!("PASS native launch from verified snapshot");
     println!("PASS publisher pin and cross-role signature refusal");
-    assert!(asset(false, "--asset=sample.txt", 0).ends_with(b"Welcome to release 1.\n\n"));
-    assert!(asset(false, "--asset=../main", 20).is_empty());
+    assert!(book(image, false, "--asset=sample.txt", 0).ends_with(b"Welcome to release 1.\n\n"));
+    assert!(book(image, false, "--asset=../main", 20).is_empty());
     assert_eq!(state(), b"1\n@bundle\n");
     let catalog = root.join("catalog");
     sign(&keys.0.join("publisher"), &catalog, CATALOG);
@@ -545,22 +529,12 @@ fn verify_repo(image: &Path, linux: bool) {
     assert_eq!(state(), b"1\n@bundle\n@repo local stable\n");
     sign(&keys.0.join("publisher"), &next, RELEASE);
     let original = fs::read(&asset).unwrap();
-    fs::write(&asset, "bad").unwrap();
+    fixture(&asset, "bad");
     assert!(call(linux, "sync", &[&local]).is_err());
-    fs::write(&asset, &original).unwrap();
+    fixture(&asset, &original);
     call(linux, "sync", &[&local]).unwrap();
     assert_eq!(state(), b"2\n1\n@bundle\n@repo local stable\n");
-    assert!(
-        super::launch(
-            image,
-            linux,
-            "Applications/Book.gem",
-            "../../compositions/document.plan",
-            &["--asset=sample.txt"],
-            0
-        )
-        .ends_with(b"Welcome to release 2.\n\n")
-    );
+    assert!(book(image, linux, "--asset=sample.txt", 0).ends_with(b"Welcome to release 2.\n\n"));
     println!("PASS selected asset access and traversal denial");
     let export = format!("{local}/portable.gem");
     call(linux, "export", &[&export]).unwrap();
@@ -590,14 +564,7 @@ fn verify_repo(image: &Path, linux: bool) {
     call(false, "detach", &[]).unwrap();
     assert_eq!(state(), b"2\n1\n@bundle\n");
     assert!(call(linux, "sync", &[&local]).is_err());
-    let output = super::launch(
-        image,
-        false,
-        "Applications/Book.gem",
-        "../../compositions/document.plan",
-        &["sample.txt"],
-        0,
-    );
+    let output = book(image, false, "sample.txt", 0);
     assert!(output.ends_with(b"scoped document\n"));
     println!("PASS pinned rollback, reactivation, offline detach and native launch");
     if linux {
@@ -625,13 +592,10 @@ fn verify_rebuild(export: &str, policy: &str, keys: &Path, linux: bool) {
     );
     fs::remove_file(&output).unwrap();
     if linux {
-        assert!(
+        crate::run(
             std::process::Command::new("./runner")
                 .args(["gem", "rebuild"])
-                .args(&args)
-                .status()
-                .unwrap()
-                .success()
+                .args(&args),
         );
     }
     println!("PASS exported source reproduces the signed executable");
@@ -642,15 +606,14 @@ fn verify_rebuild(export: &str, policy: &str, keys: &Path, linux: bool) {
     let code = fs::read_to_string(&app).unwrap();
     let changed = code.replace("no document", "missing input");
     assert_ne!(changed, code);
-    fs::write(app, &changed).unwrap();
+    fixture(app, &changed);
     assert!(build::rebuild(&args).is_err());
     let path = dir.join("manifest");
     let inventory = fs::read_to_string(&path).unwrap();
-    fs::write(
+    fixture(
         &path,
         inventory.replace(&digest(code.as_bytes()), &digest(changed.as_bytes())),
-    )
-    .unwrap();
+    );
     sign(&keys.join("publisher"), &path, RELEASE);
     let error = build::rebuild(&save).unwrap_err();
     assert!(!Path::new(&output).exists());
@@ -661,12 +624,11 @@ fn verify_rebuild(export: &str, policy: &str, keys: &Path, linux: bool) {
     // exists on the host but is outside the compiler's input directory.
     let marker = dir.join("LICENSE").canonicalize().unwrap();
     let probe = format!("{code}\nconst _: &[u8] = include_bytes!({marker:?});\n");
-    fs::write(dir.join("source/document.rs"), &probe).unwrap();
-    fs::write(
+    fixture(dir.join("source/document.rs"), &probe);
+    fixture(
         &path,
         inventory.replace(&digest(code.as_bytes()), &digest(probe.as_bytes())),
-    )
-    .unwrap();
+    );
     sign(&keys.join("publisher"), &path, RELEASE);
     assert_eq!(
         build::rebuild(&args).unwrap_err().to_string(),
@@ -680,33 +642,21 @@ fn verify_host(root: &Path, export: &str, keys: &Path, policy: &str) {
     fs::create_dir(&apps).unwrap();
     let repo = root.to_str().unwrap();
     let call = |op: &str, tail: &[&str]| {
-        std::process::Command::new("./runner")
-            .args(["gem", op])
-            .arg(&apps)
-            .arg("Copy.gem")
-            .args(tail)
-            .args(["--trust", policy])
-            .output()
-            .unwrap()
-            .status
-            .success()
+        let head = [op, apps.to_str().unwrap(), "Copy.gem"];
+        let args = [head.as_slice(), tail, &["--trust", policy]].concat();
+        gem(&args).status.success()
     };
     assert!(call("install", &["2", export]));
     let launch = |id: &str| {
-        std::process::Command::new("./runner")
-            .args([
-                "gem",
-                "run-verified",
-                "../../compositions/document.plan",
-                export,
-                id,
-                policy,
-                "--asset=sample.txt",
-            ])
-            .output()
-            .unwrap()
-            .status
-            .success()
+        let args = [
+            "run-verified",
+            DOCUMENT,
+            export,
+            id,
+            policy,
+            "--asset=sample.txt",
+        ];
+        gem(&args).status.success()
     };
     assert!(launch("quartz/document"));
     assert!(!launch("quartz/other"));
@@ -718,31 +668,20 @@ fn verify_host(root: &Path, export: &str, keys: &Path, policy: &str) {
     fs::remove_file(revoked).unwrap();
     assert!(call("verify", &[]));
     println!("PASS signed export, independent verification and local revocation");
-    let output = std::process::Command::new("./runner")
-        .args([
-            "gem",
-            "run",
-            "../../compositions/document.plan",
-            export,
-            "--asset=sample.txt",
-        ])
-        .output()
-        .unwrap();
+    let output = gem(&["run", DOCUMENT, export, "--asset=sample.txt"]);
     assert!(output.status.success() && output.stdout.ends_with(b"Welcome to release 2.\n\n"));
     let state = apps.join("Copy.gem/current");
     assert_eq!(fs::read(&state).unwrap(), b"2\n@bundle\n");
     let catalog = fs::read_to_string(root.join("offline")).unwrap();
-    fs::write(
+    fixture(
         root.join("catalog"),
         catalog.replace("quartz document", "other document"),
-    )
-    .unwrap();
+    );
     assert!(!call("attach", &[repo, "stable"]));
-    fs::write(
+    fixture(
         root.join("catalog"),
         catalog.replace("repo 2 local", "repo 2 mirror"),
-    )
-    .unwrap();
+    );
     sign(&keys.join("repository"), &root.join("catalog"), CATALOG);
     assert!(call("attach", &[repo, "stable"]));
     assert!(
@@ -750,12 +689,12 @@ fn verify_host(root: &Path, export: &str, keys: &Path, policy: &str) {
             .unwrap()
             .ends_with(b"@repo mirror stable\n")
     );
-    fs::write(root.join("catalog"), catalog).unwrap();
+    fixture(root.join("catalog"), catalog);
     sign(&keys.join("repository"), &root.join("catalog"), CATALOG);
     assert!(!call("sync", &[repo]));
     assert!(call("detach", &[]));
     assert!(call("attach", &[repo, "stable"]));
-    fs::write(apps.join("Copy.gem/2/docs/index.md"), "local").unwrap();
+    fixture(apps.join("Copy.gem/2/docs/index.md"), "local");
     assert!(!call("sync", &[repo]));
     assert!(call("detach", &[]));
     println!(
@@ -782,20 +721,24 @@ pub(super) fn verified(
     if !storage::layout::valid(path) || !name::candidate(storage::layout::split(path).1) {
         return Err(io::Error::other("invalid managed gem path"));
     }
-    let state = root.read(&format!("{path}/current"))?;
-    let active = name::selection(&state)
-        .filter(|s| s.bundle)
-        .ok_or(io::Error::other("expected managed bundle"))?
-        .active;
-    let parts = manage::snapshot(
-        &root,
-        &format!("{path}/{active}"),
-        id,
-        &base.join(policy),
-        &base.join(plan),
-        docs,
-        base,
-    )?;
+    let parts = if let Ok(data) = root.read(path) {
+        manage::packed_snapshot(&data, id, &base.join(policy), &base.join(plan), docs, base)?
+    } else {
+        let state = root.read(&format!("{path}/current"))?;
+        let active = name::selection(&state)
+            .filter(|s| s.bundle)
+            .ok_or(io::Error::other("expected managed bundle"))?
+            .active;
+        manage::snapshot(
+            &root,
+            &format!("{path}/{active}"),
+            id,
+            &base.join(policy),
+            &base.join(plan),
+            docs,
+            base,
+        )?
+    };
     // Pass private snapshots through the existing boot module interface.
     let scratch = Scratch::new()?;
     let mut inputs = Vec::new();
@@ -819,4 +762,92 @@ pub(super) fn verified(
         )));
     }
     Ok(result.stdout)
+}
+
+pub(super) fn packed_main(path: &Path) -> Vec<u8> {
+    let data = fs::read(path).unwrap();
+    archive::file(archive::open(&data).unwrap(), "main")
+        .unwrap()
+        .to_vec()
+}
+
+pub(super) fn verify_packed() {
+    let temp = Scratch::new().unwrap();
+    let dir = &temp.0;
+    let repo = dir.join("repo");
+    signed_example(&repo, false);
+    let run = |args: &[&str]| gem_at(dir, args);
+    fs::create_dir(dir.join("apps")).unwrap();
+    let app = "Book.gem";
+    let path = dir.join("apps/Book.gem");
+    assert!(
+        run(&["pack", "repo/quartz/document/1", "apps/Book.gem"])
+            .status
+            .success()
+    );
+    let first = fs::read(&path).unwrap();
+    let linux = |op: &str, args: &[&str]| {
+        let mut argv = vec![op, "apps", app];
+        argv.extend(args);
+        argv.extend(["--trust", "repo.trust"]);
+        run(&argv).status.success()
+    };
+    assert!(linux("attach", &["repo", "stable"]));
+    assert_eq!(fs::read(&path).unwrap(), first);
+    assert!(linux("pin", &[]));
+    assert!(!linux("sync", &["repo"]));
+    assert!(linux("unpin", &[]));
+    assert!(run(&["unpack", "apps/Book.gem", "edit"]).status.success());
+    fixture(dir.join("edit/assets/custom.map"), "local map");
+    assert!(run(&["pack", "edit", "apps/Book.gem"]).status.success());
+    let modified = fs::read(&path).unwrap();
+    assert!(!linux("sync", &["repo"]));
+    assert!(!linux("attach", &["repo", "stable"]));
+    assert_eq!(fs::read(&path).unwrap(), modified);
+    fixture(&path, &first);
+    assert!(linux("sync", &["repo"]));
+    let second = fs::read(&path).unwrap();
+    assert_ne!(first, second);
+    assert!(linux("export", &["copy.gem"]));
+    assert_eq!(fs::read(dir.join("copy.gem")).unwrap(), second);
+    assert!(linux("sync", &["repo"]));
+    assert!(linux("rollback", &[]));
+    assert_eq!(fs::read(&path).unwrap(), first);
+    assert!(!linux("sync", &["repo"]));
+    assert!(linux("unpin", &[]));
+    println!("PASS packed Linux attachment, mod preservation, sync and pinned rollback");
+
+    let image = dir.join("native.img");
+    storage::init_tree(&image);
+    let root = Root {
+        image: &image,
+        linux: false,
+        scope: "/",
+    };
+    let call = |op: &str, args: &[&str]| {
+        let mut argv = vec![app.to_owned()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        if op != "detach" {
+            argv.extend(["--trust".into(), "repo.trust".into()]);
+        }
+        change(&image, false, "/", op, &argv, dir)
+    };
+    call("install", &["apps/Book.gem"]).unwrap();
+    call("attach", &["repo", "stable"]).unwrap();
+    assert_eq!(root.read(app).unwrap(), first);
+    fs::rename(&repo, dir.join("offline")).unwrap();
+    call("detach", &[]).unwrap();
+    assert!(run(&["detach", "apps", app]).status.success());
+    assert_eq!(root.read(app).unwrap(), first);
+    assert!(
+        super::launch(&image, false, app, DOCUMENT, &["--asset=sample.txt"], 0)
+            .ends_with(b"Welcome to release 1.\n\n")
+    );
+    fs::rename(dir.join("offline"), &repo).unwrap();
+    assert!(call("sync", &["repo"]).is_err());
+    assert!(!linux("sync", &["repo"]));
+    call("attach", &["repo", "stable"]).unwrap();
+    call("sync", &["repo"]).unwrap();
+    assert_eq!(root.read(app).unwrap(), second);
+    println!("PASS offline detach, native launch and byte-identical sync after reattachment");
 }
