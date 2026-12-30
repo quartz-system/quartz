@@ -1,5 +1,5 @@
 // A capture is a bounded transcript. Only the immediate successor may read it.
-use super::{Error, Image, MAX_BINDINGS, MAX_TEXT, Scope};
+use super::{Error, Image, MAX_BINDINGS, MAX_TEXT, Scope, Stream, stream};
 use libquartz::BLOCK;
 
 pub(super) struct Capture {
@@ -26,34 +26,192 @@ impl Capture {
     }
 }
 
+use super::document::Draft;
+
+pub const WIDTH: usize = 4;
+pub type Group<'a> = [Option<Job<'a>>; WIDTH];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Exit(u8),
+    Fault,
+    Timeout,
+    Deadlock,
+    NoMemory,
+    HostFailure,
+}
+impl Outcome {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Exit(n) => n,
+            Self::Fault => 21,
+            Self::Timeout => 22,
+            Self::Deadlock => 24,
+            Self::NoMemory => 25,
+            Self::HostFailure => 126,
+        }
+    }
+}
+
+pub struct Job<'a> {
+    pub image: Image<'a>,
+    pub scope: Scope<'a>,
+    outcome: Option<Outcome>,
+}
+
+impl Job<'_> {
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome
+    }
+
+    pub fn finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    // Publish EOF immediately, even while other members of this row run.
+    pub fn finish(&mut self, outcome: Outcome) {
+        assert!(!self.finished());
+        self.scope.close();
+        self.outcome = Some(outcome);
+    }
+}
+
+impl<'a> Scope<'a> {
+    pub fn child(&mut self, handle: u32, grants: &[u8]) -> Result<Job<'a>, i32> {
+        let Some(super::Provider::Program(bytes)) =
+            self.provider(handle, libquartz::EXECUTE).copied()
+        else {
+            return Err(libquartz::DENIED);
+        };
+        if grants.len() > 255 {
+            return Err(libquartz::INVALID);
+        }
+        let image = Image::parse(bytes).map_err(|_| libquartz::INVALID)?;
+        let scope = Scope::bind(image.contract, grants, &[], &[], None, Some(self))
+            .map_err(|_| libquartz::DENIED)?;
+        Ok(Job {
+            image,
+            scope,
+            outcome: None,
+        })
+    }
+}
+
 fn prepare<'a>(
     gem: &'a [u8],
     plan: &[u8],
     docs: &[&'a [u8]],
-) -> Result<(Image<'a>, Scope<'a>), Error> {
+    links: &'a [Stream],
+    tree: Option<super::tree::Tree<'a>>,
+) -> Result<Job<'a>, Error> {
     if docs.len() > MAX_BINDINGS {
         return Err(Error::Plan);
     }
     let image = Image::parse(gem)?;
-    let scope = Scope::bind(image.contract, plan, docs)?;
-    Ok((image, scope))
+    let scope = Scope::bind(image.contract, plan, docs, links, tree, None)?;
+    Ok(Job {
+        image,
+        scope,
+        outcome: None,
+    })
 }
 
-/// A host may supply one launch directly or a sequence of independent launches.
-/// Rows only select pre-supplied resources. No filenames reach a guest.
-pub fn session(parts: &[&[u8]], mut run: impl FnMut(&Image, Scope) -> u8) -> u8 {
-    let Some(first) = parts.first() else {
+// A row is a barrier. Failure order follows the declaration, never timing.
+fn execute(group: &mut Group, run: &mut impl FnMut(&mut Group)) -> u8 {
+    run(group);
+    for job in group.iter().flatten() {
+        let result = job.outcome.unwrap_or(Outcome::HostFailure);
+        if result != Outcome::Exit(0) {
+            return result.code();
+        }
+    }
+    0
+}
+
+fn select<'a>(
+    fields: &str,
+    parts: &[&'a [u8]],
+    current: Option<&'a [u8]>,
+    reserved: usize,
+    previous: Option<&'a [u8]>,
+    links: &'a [Stream],
+    tree: Option<super::tree::Tree<'a>>,
+) -> Result<Job<'a>, Error> {
+    let mut selected: [&[u8]; 2 + MAX_BINDINGS] = [&[]; 2 + MAX_BINDINGS];
+    let mut count = 0;
+    let mut depends = false;
+    for field in fields.split_ascii_whitespace() {
+        if count == selected.len() {
+            return Err(Error::Plan);
+        }
+        selected[count] = if count >= 2 && field == "current" {
+            current.ok_or(Error::Missing)?
+        } else if count >= 2 && field == "previous" {
+            depends = true;
+            previous.ok_or(Error::Missing)?
+        } else {
+            let slot = field.parse::<usize>().map_err(|_| Error::Plan)?;
+            if slot == 0 || slot == reserved {
+                return Err(Error::Plan);
+            }
+            parts.get(slot).ok_or(Error::Missing)?
+        };
+        count += 1;
+    }
+    if previous.is_some() != depends {
+        return Err(Error::Plan);
+    }
+    let [gem, plan, docs @ ..] = &selected[..count] else {
+        return Err(Error::Plan);
+    };
+    prepare(gem, plan, docs, links, tree)
+}
+
+/// The first part is host policy. Validate the entire sequence before running it.
+pub fn session<const N: usize>(
+    parts: &[&[u8]],
+    persisted: Option<&[u8]>,
+    io: Option<&super::cache::Io>,
+    executable: &mut [u8],
+    buffers: &mut [[u8; N]; 2],
+    mut run: impl FnMut(&mut Group),
+    mut publish: impl FnMut(&[u8]) -> bool,
+) -> u8 {
+    let [plan, gem, docs @ ..] = parts else {
         return 20;
     };
-    // The first part is host policy, never the guest image.
-    let Some(rows) = first.strip_prefix(b"QSESSION 1\n") else {
-        let [plan, gem, docs @ ..] = parts else {
+    let input;
+    let (plan, gem, docs) = if plan.starts_with(super::LAUNCH) {
+        let Some(tree) = persisted else { return 20 };
+        let Some(image) = super::load(plan, tree, io, executable) else {
             return 20;
         };
-        return match prepare(gem, plan, docs) {
-            Ok((image, scope)) => run(&image, scope),
-            Err(_) => 20,
+        if gem.starts_with(b"QSESSION ") {
+            return 20;
+        }
+        let documents = if let Some(asset) = image.asset {
+            if !docs.is_empty() {
+                return 20;
+            }
+            input = [asset];
+            &input[..]
+        } else {
+            docs
         };
+        (*gem, image.main, documents)
+    } else {
+        (*plan, *gem, docs)
+    };
+    let Some(rows) = plan.strip_prefix(b"QSESSION 1\n") else {
+        let Ok(job) = prepare(gem, plan, docs, &[], None) else {
+            return 20;
+        };
+        if job.scope.replaces() {
+            return 20;
+        }
+        let mut group = [const { None }; WIDTH];
+        group[0] = Some(job);
+        return execute(&mut group, &mut run);
     };
     let Ok(text) = core::str::from_utf8(rows) else {
         return 20;
@@ -61,9 +219,43 @@ pub fn session(parts: &[&[u8]], mut run: impl FnMut(&Image, Scope) -> u8) -> u8 
     if text.is_empty() || rows.len() > MAX_TEXT || parts.len() > 32 {
         return 20;
     }
+    let mut reserved = 0;
+    let directory = text.starts_with("directory ");
+    let (initial, text) = if let Some(rest) = text
+        .strip_prefix("document ")
+        .or_else(|| text.strip_prefix("directory "))
+    {
+        let Some((number, rows)) = rest.split_once('\n') else {
+            return 20;
+        };
+        if number == "disk" {
+            if rows.is_empty() || persisted.is_none() {
+                return 20;
+            }
+            (persisted, rows)
+        } else {
+            let Ok(slot) = number.parse::<usize>() else {
+                return 20;
+            };
+            if slot == 0 || slot >= parts.len() || rows.is_empty() {
+                return 20;
+            }
+            // A hosted tree is backing storage, never a selectable raw document.
+            if directory {
+                reserved = slot;
+            }
+            (Some(parts[slot]), rows)
+        }
+    } else {
+        (None, text)
+    };
+    if directory && !initial.is_some_and(|bytes| super::layout::validate(bytes, io.is_some())) {
+        return 20;
+    }
     let mut status = 0;
-    // Validate the complete sequence before giving any guest control.
-    for execute in [false, true] {
+    for active in [false, true] {
+        let mut saved_len = None;
+        let [mut saved, mut draft] = buffers.each_mut();
         let mut prior = Capture::EMPTY;
         let mut next = Capture::EMPTY;
         let mut available = false;
@@ -71,60 +263,90 @@ pub fn session(parts: &[&[u8]], mut run: impl FnMut(&Image, Scope) -> u8) -> u8 
         for row in text.lines() {
             let capture = row.ends_with(" |");
             let row = row.strip_suffix(" |").unwrap_or(row);
-            let mut depends = false;
-            let mut selected: [&[u8]; 2 + MAX_BINDINGS] = [&[]; 2 + MAX_BINDINGS];
-            let mut count = 0;
-            for field in row.split_ascii_whitespace() {
-                if count == selected.len() {
+            if (capture || available) && row.contains('&') {
+                return 20;
+            }
+            let previous = available.then_some(&prior.bytes[..prior.len]);
+            let links = [const { Stream::EMPTY }; WIDTH];
+            let mut group = [const { None }; WIDTH];
+            let current = saved_len.map(|n| &saved[..n]).or(initial);
+            let mut writer = None;
+            for (i, fields) in row.split('&').enumerate() {
+                if i >= WIDTH {
                     return 20;
                 }
-                selected[count] = if field == "previous" {
-                    if !available || count < 2 {
-                        return 20;
-                    }
-                    depends = true;
-                    &prior.bytes[..prior.len]
-                } else {
-                    let Ok(slot) = field.parse::<usize>() else {
-                        return 20;
-                    };
-                    if slot == 0 || slot >= parts.len() {
-                        return 20;
-                    }
-                    parts[slot]
+                let Ok(job) = select(
+                    fields,
+                    parts,
+                    if directory { None } else { current },
+                    reserved,
+                    previous,
+                    &links,
+                    if directory {
+                        current.map(|bytes| (bytes, io))
+                    } else {
+                        None
+                    },
+                ) else {
+                    return 20;
                 };
-                count += 1;
+                if job.scope.replaces() && (current.is_none() || writer.replace(i).is_some()) {
+                    return 20;
+                }
+                group[i] = Some(job);
             }
-            let [gem, plan, docs @ ..] = &selected[..count] else {
-                return 20;
-            };
-            let Ok((image, mut scope)) = prepare(gem, plan, docs) else {
-                return 20;
-            };
-            if available != depends {
+            // Raw Ethernet has one consumer. Applications share it through streams.
+            let nics = group
+                .iter()
+                .flatten()
+                .flat_map(|job| job.scope.providers.iter())
+                .filter(|p| matches!(p, super::Provider::Ethernet))
+                .count();
+            if nics > 1 || !stream::valid(&group) {
                 return 20;
             }
             available = capture;
-            if !execute {
+            if !active {
                 continue;
             }
-            if failed && depends {
+            if failed {
                 failed = capture;
                 continue;
             }
             next.len = 0;
             next.overflow = false;
             if capture {
-                scope.capture = Some(&mut next);
+                group[0].as_mut().unwrap().scope.capture = Some(&mut next);
             }
-            let mut result = run(&image, scope);
+            if let Some(i) = writer {
+                group[i].as_mut().unwrap().scope.draft =
+                    Some(Draft::new(draft, directory, io.is_some()));
+            }
+            let mut result = execute(&mut group, &mut run);
+            if let Some(i) = writer {
+                let job = group.into_iter().nth(i).unwrap().unwrap();
+                let success = job.outcome == Some(Outcome::Exit(0));
+                let transaction = job.scope.draft.unwrap();
+                if success && !job.scope.capture.is_some_and(|capture| capture.overflow) {
+                    if let Some(bytes) = transaction.contents() {
+                        if publish(bytes) {
+                            saved_len = Some(bytes.len());
+                            core::mem::swap(&mut saved, &mut draft);
+                        } else if result == 0 {
+                            result = 27;
+                        }
+                    } else if transaction.overflowed() && result == 0 {
+                        result = 26;
+                    }
+                }
+            }
             if next.overflow {
                 result = 23;
             }
             if status == 0 {
                 status = result;
             }
-            failed = result != 0;
+            failed = capture && result != 0;
             if capture {
                 core::mem::swap(&mut prior, &mut next);
             }

@@ -1,0 +1,4 @@
+clock monotonic
+nic ethernet
+request serial
+response console

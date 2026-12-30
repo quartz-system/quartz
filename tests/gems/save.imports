@@ -1,0 +1,3 @@
+source document 1 read required
+target document 1 write required
+mode document 1 read optional

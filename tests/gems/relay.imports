@@ -1,0 +1,4 @@
+file document 1 read optional
+in stream 1 read optional
+out stream 1 write optional
+display terminal 1 write optional

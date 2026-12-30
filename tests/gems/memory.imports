@@ -1,0 +1,2 @@
+mode document 1 read required
+out terminal 1 write required

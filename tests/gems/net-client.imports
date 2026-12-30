@@ -1,0 +1,4 @@
+send stream 1 write required
+receive stream 1 read required
+message document 1 read required
+display terminal 1 write required

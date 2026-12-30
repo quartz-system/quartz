@@ -18,14 +18,23 @@ root:
     .zero 4088
 middle:
     .quad leaves + 7
-    .zero 4088
+    .zero 16
+    .quad pci + 3
+    .zero 4064
+# Q35 PCI aperture, uncached and supervisor-only during system calls.
+.global pci
+pci:
+    .set page, 0xc000009b
+    .rept 512
+    .quad page
+    .set page, page + 0x200000
+    .endr
 leaves:
-    # Kernel and boot modules, user code, then a non-executable user stack.
+    # Kernel and boot modules only. Each guest gets a separate root.
     .quad 0x83, 0x200083, 0x400083, 0x600083
-    .quad 0x800085, 0x8000000000a00087
-    .zero 4048
+    .zero 4064
 .section .bss,"aw",@nobits
 .balign 16
-    .skip 65536
+    .skip 196608
 stack_top:
 .code64

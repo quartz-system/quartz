@@ -1,0 +1,7 @@
+run program 1 execute required
+out terminal 1 write required
+input document 1 read required
+secret document 1 read required
+once document 1 read required
+bad document 1 read required
+crash document 1 read required

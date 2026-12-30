@@ -1,0 +1,8 @@
+clock monotonic
+nic ethernet
+routes 1
+left link 1
+left-out link 2
+right link 3
+right-out link 4
+repository serial-console

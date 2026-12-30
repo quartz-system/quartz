@@ -1,0 +1,8 @@
+clock clock 1 read required
+nic ethernet 1 frames required
+routes document 1 read required
+left stream 1 try-read required
+left-out stream 1 try-write required
+right stream 1 try-read optional
+right-out stream 1 try-write optional
+grants stream 1 try-read optional

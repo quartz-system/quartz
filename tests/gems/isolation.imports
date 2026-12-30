@@ -1,0 +1,3 @@
+seed document 1 read required
+in stream 1 read required
+out stream 1 write required

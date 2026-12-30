@@ -1,5 +1,10 @@
 // Build the x86-64 preview and exercise the same gem bytes on each host.
 mod budget;
+mod bundles;
+mod checks;
+mod folders;
+mod storage;
+mod tls;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -8,14 +13,7 @@ fn run(cmd: &mut Command) {
     assert!(cmd.status().unwrap().success(), "{cmd:?}");
 }
 
-fn compiler(native: bool) -> Command {
-    let mut cmd = Command::new("rustc");
-    cmd.args(["--edition=2024", "-Cpanic=abort", "-Copt-level=s"]);
-    if native {
-        cmd.args(["--target=x86_64-unknown-none"]);
-    }
-    cmd
-}
+use folders::build::compiler;
 
 fn library(native: bool, name: &str, path: &str, extra: &[&str]) {
     let dir = if native { "native" } else { "host" };
@@ -32,12 +30,43 @@ fn library(native: bool, name: &str, path: &str, extra: &[&str]) {
 }
 
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [cmd, op, rest @ ..] = args.as_slice()
+        && cmd == "fs"
+        && matches!(
+            op.as_str(),
+            "rebuild" | "publish" | "promote" | "audit" | "rotate"
+        )
+    {
+        let result = if op == "rebuild" {
+            folders::build::rebuild(rest)
+        } else {
+            folders::admin::run(op, rest)
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let caller = std::env::current_dir().unwrap();
+    let file = match args.as_slice() {
+        [name, path] if name == "count" => Some(std::fs::canonicalize(path).expect("open input")),
+        [name, ..] if name == "storage" || name == "fs" => None,
+        [name] if name == "demo" || name == "network" => None,
+        [] => None,
+        _ => panic!("usage: cargo run --offline [-- demo | network | count FILE | storage | fs]"),
+    };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     budget::check(root);
     std::env::set_current_dir(root).unwrap();
     fs::create_dir_all("target/proof/native").unwrap();
     fs::create_dir_all("target/proof/host").unwrap();
     std::env::set_current_dir("target/proof").unwrap();
+    let workspace = fs::File::open(".").unwrap();
+    workspace
+        .try_lock()
+        .expect("another preview build is running");
 
     let linux = Path::new("../../../quartz-framework/main.rs").exists();
     for native in [true, false] {
@@ -78,19 +107,132 @@ fn main() {
             run(cmd.args(["../../../quartz-framework/main.rs", "-o", "runner"]));
         }
     }
-    let mode = std::env::args().nth(1);
-    for name in ["document", "join"] {
+    library(
+        true,
+        "agate",
+        "../../userspace/agate/lib.rs",
+        &["--extern", "libquartz=native/liblibquartz.rlib"],
+    );
+    build_gem("cat");
+    build_gem("wc");
+    if let Some(path) = file {
+        return count(linux, &path);
+    }
+    for name in ["document", "join", "relay", "save"] {
         build_gem(name);
     }
-    if mode.as_deref() == Some("demo") {
+    if args.is_empty() || args.first().is_some_and(|a| a == "demo") {
+        build_gem("memory");
+        build_gem("parent");
+        checks::memory(linux);
+    }
+    build_gem("folder");
+    build_gem("list");
+    build_gem("select");
+    build_gem("tide");
+    if args.is_empty() || args.iter().any(|a| a == "--alongside" || a == "network") {
+        build_gem("tide-mixed");
+    }
+    if args.first().is_some_and(|name| name == "fs") {
+        assert!(
+            linux || !args.get(1).is_some_and(|flag| flag == "--linux"),
+            "quartz-framework checkout required"
+        );
+        return folders::run(&caller, &args[1..]);
+    }
+    if args.first().is_some_and(|name| name == "storage") {
+        return storage::run(&caller, &args[1..]);
+    }
+    if args.first().is_some_and(|name| name == "demo") {
         return demo(linux);
     }
-    if mode.is_some() {
-        panic!("usage: cargo run --offline [-- demo]");
+    build_gem("tide-stream");
+    build_gem("net-client");
+    build_gem("channels");
+    if !args.is_empty() {
+        if let Ok(size) = std::env::var("QUARTZ_BENCH_MIB") {
+            return folders::network::benchmark(size.parse().unwrap());
+        }
+        folders::shared::verify();
+        return folders::network::verify();
     }
     build_gem("fault");
+    build_gem("clock");
     build_gem("spin");
-    verify(linux)
+    build_gem("isolation");
+    build_gem("pages");
+    checks::verify(linux);
+    if linux {
+        bundles::verify();
+    }
+    storage::run(&caller, &[]);
+    folders::verify(linux)
+}
+
+// Multiboot treats commas and spaces as delimiters. Avoid copying a
+// potentially private document into the build directory.
+struct Input(String);
+
+impl Input {
+    fn open(path: &Path, limit: usize) -> Self {
+        let meta = path.metadata().unwrap();
+        assert!(
+            meta.is_file() && meta.len() <= limit as u64,
+            "expected a regular file of at most {limit} bytes"
+        );
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let link = format!(
+            "input-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        std::os::unix::fs::symlink(path, &link).unwrap();
+        Self(link)
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn count(linux: bool, path: &Path) {
+    let link = Input::open(path, 1024 * 1024);
+    let parts = count_parts(&link.0);
+    let native = vm(&parts.join(",")).output();
+    let hosted = linux.then(|| {
+        Command::new("timeout")
+            .args(["8", "./runner"])
+            .args(parts)
+            .output()
+    });
+
+    let native = native.unwrap();
+    let hosted = hosted.transpose().unwrap();
+    assert_eq!(native.status.code(), Some(1), "{native:?}");
+    assert!(native.stderr.is_empty(), "{native:?}");
+    if let Some(host) = hosted {
+        assert!(host.status.success(), "{host:?}");
+        assert_eq!(host.stdout, native.stdout);
+    }
+    println!(
+        "lines words bytes ({})",
+        if linux { "QEMU + Linux" } else { "QEMU" }
+    );
+    print!("{}", String::from_utf8(native.stdout).unwrap());
+}
+
+fn count_parts(file: &str) -> [&str; 6] {
+    [
+        "../../compositions/count.session",
+        "cat.gem",
+        "../../compositions/producer.plan",
+        file,
+        "wc.gem",
+        "../../compositions/consumer.plan",
+    ]
 }
 
 fn demo(linux: bool) {
@@ -106,6 +248,39 @@ fn demo(linux: bool) {
         "document.gem",
         "../../compositions/document.plan",
     ];
+    show(
+        linux,
+        &parts,
+        &format!("{BANNER}Hello from two quartz gems.\n"),
+    );
+    let live = [
+        "../../compositions/live.session",
+        "relay.gem",
+        "../../compositions/producer.plan",
+        "live.txt",
+        "../../compositions/consumer.plan",
+    ];
+    let message = "Two live guests sharing a bounded stream.\n";
+    fs::write("live.txt", message).unwrap();
+    show(linux, &live, message);
+    fs::write("old.txt", "Before save\n").unwrap();
+    fs::write("new.txt", "After save\n").unwrap();
+    show(
+        linux,
+        &[
+            "../../compositions/save.session",
+            "save.gem",
+            "../../compositions/save.plan",
+            "old.txt",
+            "relay.gem",
+            "../../compositions/show.plan",
+            "new.txt",
+        ],
+        "Before save\nAfter save\n",
+    );
+}
+
+fn show(linux: bool, parts: &[&str], expected: &str) {
     let mut host = Command::new("timeout");
     host.args(["8", "./runner"]).args(parts);
     for (name, mut command, code) in [
@@ -120,223 +295,65 @@ fn demo(linux: bool) {
         assert_eq!(result.status.code(), Some(code), "{result:?}");
         let text = String::from_utf8(result.stdout).unwrap();
         println!("\n{name}\n{text}");
-        assert_eq!(text, format!("{BANNER}Hello from two quartz gems.\n"));
+        assert_eq!(text, expected);
     }
 }
 
 const BANNER: &str = "write and sibling denied\ndirect open denied\n";
 
-fn verify(linux: bool) {
-    fs::write("document.txt", "hello quartz").unwrap();
-    fs::write("other.txt", "second document\nαβγ").unwrap();
-    fs::write("sibling.txt", "private").unwrap();
-    let normal = fs::read_to_string("../../compositions/document.plan").unwrap();
-    let join = fs::read_to_string("../../compositions/join.plan").unwrap();
-    let before = fs::read("document.gem").unwrap();
-    for (plan, result) in [
-        (normal.as_str(), "hello quartz"),
-        ("input 2\ndisplay console", "second document\nαβγ"),
-        ("display console", "no document"),
-        ("display console\ninput 1 once", "h\nprovider gone"),
-    ] {
-        let transcript = format!("{BANNER}{result}\n");
-        test(linux, "document", plan, Some(&transcript));
-    }
-    assert_eq!(fs::read("document.gem").unwrap(), before);
-    test(
-        linux,
-        "join",
-        &join,
-        Some("hello quartzsecond document\nαβγ"),
-    );
-    test(
-        linux,
-        "join",
-        "right 1\nout console\nleft 2",
-        Some("second document\nαβγhello quartz"),
-    );
-    test(
-        linux,
-        "join",
-        "out console\nright 1\nleft 1",
-        Some("hello quartzhello quartz"),
-    );
-    for plan in [
-        "out console\nleft 1",
-        "left 1\nright 2",
-        "out console\nleft 1\nleft 2\nright 2",
-        "out console\nleft 1\nright 3",
-        "out console\nleft 1\nright console",
-        "out console\nleft 1\nright 2\nextra 1",
-        "out console\nleft sibling.txt\nright 2",
-    ] {
-        test(linux, "join", plan, None);
-    }
-    let long = "abcdefghij".repeat(8193);
-    fs::write("long.txt", &long).unwrap();
-    fs::write("long.plan", &normal).unwrap();
-    let body = format!("{BANNER}{long}\n");
-    both(linux, &["long.plan", "document.gem", "long.txt"], 0, &body);
-    println!("PASS {} bytes in one grant", long.len());
-    for (label, old, new) in [
-        ("interface revision", "document 1", "document 9"),
-        ("grant escalation", "1 read", "1 edit"),
-        ("bad header", "QGEM", "FAIL"),
-    ] {
-        let mut bad = before.clone();
-        let pos = bad
-            .windows(old.len())
-            .position(|bytes| bytes == old.as_bytes())
-            .unwrap();
-        bad[pos..pos + old.len()].copy_from_slice(new.as_bytes());
-        fs::write("broken.gem", bad).unwrap();
-        test(linux, "broken", &normal, None);
-        println!("Rejected {label}");
-    }
-    let mut invalid = before.clone();
-    let count = u32::from_le_bytes(invalid[16..20].try_into().unwrap());
-    invalid[16..20].copy_from_slice(&(count + 24).to_le_bytes());
-    invalid.extend(u64::MAX.to_le_bytes());
-    invalid.extend(8u64.to_le_bytes());
-    invalid.extend(0u64.to_le_bytes());
-    fs::write("broken.gem", invalid).unwrap();
-    test(linux, "broken", &normal, None);
-    let mut broken = before;
-    broken.pop();
-    fs::write("broken.gem", broken).unwrap();
-    test(linux, "broken", &normal, None);
-    fs::write("pair.plan", &join).unwrap();
-    fs::write("private.plan", "display console").unwrap();
-    fs::write("granted.plan", &normal).unwrap();
-    fs::write("empty.plan", "\n").unwrap();
-
-    let output =
-        format!("{BANNER}hello quartz\n{BANNER}no document\n{BANNER}second document\nαβγ\n");
-    batch(linux, "1 2 3\n1 4\n1 2 5", 0, &output);
-    batch(linux, "1 2 3\n6 7\n1 4\n1 2 5", 21, &output);
-    batch(linux, "8 7\n1 4", 22, &format!("{BANNER}no document\n"));
-    batch(
-        linux,
-        "9 10 3 5 |\n1 2 previous",
-        0,
-        &format!("{BANNER}hello quartzsecond document\nαβγ\n"),
-    );
-    batch(
-        linux,
-        "6 7 |\n1 2 previous\n1 4",
-        21,
-        &format!("{BANNER}no document\n"),
-    );
-    batch(
-        linux,
-        "1 2 11 |\n1 2 previous\n1 4",
-        23,
-        &format!("{BANNER}no document\n"),
-    );
-    batch(
-        linux,
-        "9 10 3 3 |\n9 10 previous 3 |\n1 2 previous",
-        0,
-        &format!("{BANNER}hello quartzhello quartzhello quartz\n"),
-    );
-    batch(linux, "1 2 previous", 20, "");
-    batch(linux, "1 2 3\n1 2 99", 20, "");
-    assert_eq!(fs::read("sibling.txt").unwrap(), b"private");
-    println!(
-        "Tested {}",
-        if linux {
-            "QEMU + Linux"
-        } else {
-            "QEMU only (Linux host missing)"
-        }
-    );
-}
-
 fn build_gem(name: &str) {
-    run(compiler(true).args([
-        &format!("../../tests/gems/{name}.rs"),
+    let mut rust = compiler(true);
+    let source = if matches!(name, "tide-stream" | "tide-mixed") {
+        "tide"
+    } else if matches!(name, "cat" | "wc") {
+        rust.args([
+            "--cfg",
+            name,
+            "--extern",
+            "agate=native/libagate.rlib",
+            "-L",
+            "native",
+        ]);
+        "command"
+    } else {
+        name
+    };
+    let dir = if source == "tide" {
+        tls::configure(&mut rust);
+        "../../userspace/tide"
+    } else if matches!(name, "list" | "select") {
+        "../../userspace/gem"
+    } else {
+        "../../tests/gems"
+    };
+    rust.args([
+        &format!("{dir}/{source}.rs"),
         "--extern",
         "libquartz=native/liblibquartz.rlib",
-        "-Clto=fat",
-        "-Crelocation-model=pic",
-        "-Clink-arg=-T../../tests/gems/gem.ld",
-        "-o",
-        "app.elf",
-    ]));
-    run(Command::new("objcopy").args(["-O", "binary", "-j", ".image", "app.elf", "app.bin"]));
-    run(Command::new("objcopy").args(["-O", "binary", "-j", ".rela.dyn", "app.elf", "app.rela"]));
-    let relocations = fs::read("app.rela").unwrap();
-    let imports = fs::read(format!("../../tests/gems/{name}.imports")).unwrap();
-    let code = fs::read("app.bin").unwrap();
-    let mut gem = b"QGEM\x02x64".to_vec();
-    gem.extend((imports.len() as u32).to_le_bytes());
-    gem.extend((code.len() as u32).to_le_bytes());
-    gem.extend((relocations.len() as u32).to_le_bytes());
-    gem.extend(imports);
-    gem.extend(code);
-    gem.extend(relocations);
+    ]);
+    let imports = fs::read(format!("{dir}/{name}.imports")).unwrap();
+    let gem = folders::build::image(
+        Path::new("."),
+        &mut rust,
+        "../../tests/gems/gem.ld",
+        &imports,
+        false,
+    )
+    .unwrap();
     println!("{name}.gem ({} bytes)", gem.len());
     fs::write(format!("{name}.gem"), gem).unwrap();
 }
 
-fn test(linux: bool, name: &str, plan: &str, expected: Option<&str>) {
-    fs::write("test.plan", plan).unwrap();
-    let gem = format!("{name}.gem");
-    let code = if expected.is_some() { 0 } else { 20 };
-    both(
-        linux,
-        &["test.plan", &gem, "document.txt", "other.txt"],
-        code,
-        expected.unwrap_or(""),
-    );
-    println!(
-        "PASS {name} {} {plan:?}",
-        if code == 0 { "bound" } else { "refused" }
-    );
-}
-
-fn batch(linux: bool, rows: &str, status: i32, output: &str) {
-    fs::write("batch", format!("QSESSION 1\n{rows}\n")).unwrap();
-    let args = [
-        "batch",
-        "document.gem",
-        "granted.plan",
-        "document.txt",
-        "private.plan",
-        "other.txt",
-        "fault.gem",
-        "empty.plan",
-        "spin.gem",
-        "join.gem",
-        "pair.plan",
-        "long.txt",
-    ];
-    both(linux, &args, status, output);
-    let reason = match status {
-        0 => "completed",
-        20 => "rejected before launch",
-        21 => "recovered from a fault",
-        22 => "stopped a runaway guest",
-        23 => "discarded oversized output",
-        _ => unreachable!(),
-    };
-    println!("PASS session {reason} {rows:?}");
-}
-
-fn both(linux: bool, args: &[&str], code: i32, expected: &str) {
-    check(vm(&args.join(",")), 2 * code + 1, expected);
-    if linux {
-        let mut host = Command::new("timeout");
-        host.args(["8", "./runner"]).args(args);
-        check(host, code, expected);
-    }
-}
-
 fn vm(modules: &str) -> Command {
+    vm_console(modules, "stdio", "8")
+}
+fn vm_console(modules: &str, console: &str, seconds: &str) -> Command {
     let mut vm = Command::new("timeout");
+    vm.args([seconds, "qemu-system-x86_64"]);
+    configure_vm(vm, modules, console)
+}
+fn configure_vm(mut vm: Command, modules: &str, console: &str) -> Command {
     vm.args([
-        "8",
-        "qemu-system-x86_64",
         "-machine",
         "q35",
         "-cpu",
@@ -346,7 +363,7 @@ fn vm(modules: &str) -> Command {
         "-no-reboot",
         "-nodefaults",
         "-debugcon",
-        "stdio",
+        console,
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=1",
         "-kernel",
@@ -355,17 +372,4 @@ fn vm(modules: &str) -> Command {
         modules,
     ]);
     vm
-}
-
-fn check(mut cmd: Command, code: i32, expected: &str) {
-    let result = cmd.output().unwrap();
-    let output = &result.stdout;
-    assert!(
-        result.status.code() == Some(code) && output == expected.as_bytes(),
-        "{cmd:?} {} stdout length {} expected {} stderr={}",
-        result.status,
-        output.len(),
-        expected.len(),
-        String::from_utf8_lossy(&result.stderr)
-    );
 }

@@ -1,1 +1,2 @@
-
+out stream 1 write optional
+in stream 1 read optional

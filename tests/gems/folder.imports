@@ -1,0 +1,6 @@
+root directory 1 read optional
+writer directory 1 edit optional
+request document 1 read required
+input document 1 read optional
+fault document 1 read optional
+display terminal 1 write required
