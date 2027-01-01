@@ -13,7 +13,12 @@ type Fetch<'a> = dyn Fn(usize, &mut [u8]) -> Option<()> + 'a;
 #[cfg(not(target_os = "none"))]
 type Fetch<'a> = dyn Fn(usize, &mut [u8]) -> Option<()> + Sync + 'a;
 
+/// Optional read-only files supplied by the owner of a mounted asset tree.
+pub trait Imports: Sync {
+    fn get(&self, name: &str) -> Option<&[u8]>;
+}
 pub struct Assets<'a> {
+    pub imports: Option<&'a dyn Imports>,
     pub headers: &'a [u8],
     pub read: &'a Fetch<'a>,
 }

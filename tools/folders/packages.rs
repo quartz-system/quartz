@@ -224,6 +224,9 @@ pub(super) fn example(root: &Path, source: bool) {
     signed_example(root, source);
 }
 pub(super) fn signed_example(root: &Path, source: bool) -> Scratch {
+    example_policy(root, source, false)
+}
+fn example_policy(root: &Path, source: bool, mods: bool) -> Scratch {
     fs::create_dir(root).unwrap();
     let policy = root.with_file_name(format!(
         "{}.trust",
@@ -282,14 +285,17 @@ pub(super) fn signed_example(root: &Path, source: bool) -> Scratch {
                 "# Document {version}\n\nGive this gem one document named input and a terminal named display. It prints the input and checks that it cannot open a sibling. Try assets/sample.txt.\n"
             ),
         );
-        manifest(&[
+        let mut args = vec![
             dir.to_str().unwrap().into(),
             "quartz".into(),
             "document".into(),
             version.into(),
             version.into(),
-        ])
-        .unwrap();
+        ];
+        if mods {
+            args.push("--mods".into());
+        }
+        manifest(&args).unwrap();
         sign(&keys.0.join("publisher"), &dir.join("manifest"), RELEASE);
         if source {
             fs::remove_file(dir.join("main")).unwrap();
@@ -413,7 +419,7 @@ pub(super) fn verify_source(linux: bool) {
     call("install-from", &install).unwrap();
     let read = || {
         request(1, ".track-Book.gem", "Applications", false);
-        super::native(&image, "sample.txt", 0)[64..].to_vec()
+        super::native(&image, "sample.txt", 0)[manage::RECEIPT..].to_vec()
     };
     assert_eq!(read(), b"1\n@bundle\n@source local stable\n");
     publish(&full.replace("source 2 local", "repo 2 local"));
@@ -775,7 +781,7 @@ pub(super) fn verify_packed() {
     let temp = Scratch::new().unwrap();
     let dir = &temp.0;
     let repo = dir.join("repo");
-    signed_example(&repo, false);
+    example_policy(&repo, false, true);
     let run = |args: &[&str]| gem_at(dir, args);
     fs::create_dir(dir.join("apps")).unwrap();
     let app = "Book.gem";
@@ -804,6 +810,107 @@ pub(super) fn verify_packed() {
     assert!(!linux("sync", &["repo"]));
     assert!(!linux("attach", &["repo", "stable"]));
     assert_eq!(fs::read(&path).unwrap(), modified);
+    let rollback = || {
+        assert!(linux("rollback", &[]));
+        assert!(!linux("sync", &["repo"]));
+        assert!(linux("unpin", &[]));
+    };
+    assert!(linux("sync", &["repo", "--take", "assets/custom.map"]));
+    rollback();
+    assert_eq!(fs::read(&path).unwrap(), modified);
+    fs::create_dir(dir.join("edit/mods")).unwrap();
+    fs::rename(
+        dir.join("edit/assets/custom.map"),
+        dir.join("edit/mods/custom.map"),
+    )
+    .unwrap();
+    let repack = || {
+        assert!(run(&["pack", "edit", "apps/Book.gem"]).status.success());
+        fs::read(&path).unwrap()
+    };
+    let extended = repack();
+    let status = |kind: &str| {
+        let out = run(&["status", "apps", app, "--trust", "repo.trust"]);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(kind),
+            "{kind} {out:?}"
+        );
+    };
+    for key in ["manifest.sig", "main"] {
+        let mut changed = extended.clone();
+        let content = archive::file(archive::open(&extended).unwrap(), key).unwrap();
+        let offset = content.as_ptr() as usize - extended.as_ptr() as usize;
+        changed[offset] ^= 0xff;
+        fixture(&path, &changed);
+        status(if key == "main" {
+            "modified"
+        } else {
+            "unverified"
+        });
+        assert!(!linux("sync", &["repo"]));
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        if key == "main" {
+            assert!(!linux("sync", &["repo", "--keep", "main"]));
+            assert!(linux("sync", &["repo", "--take", "main"]));
+        }
+        fixture(&path, &extended);
+        if key == "main" {
+            assert!(!linux("attach", &["repo", "stable"]));
+            fixture(&path, &first);
+            assert!(linux("attach", &["repo", "stable"]));
+            fixture(&path, &extended);
+        }
+    }
+    status("extended");
+    assert!(!linux("verify", &[]));
+    assert!(linux("sync", &["repo"]));
+    let updated = fs::read(&path).unwrap();
+    let tree = archive::open(&updated).unwrap();
+    assert_eq!(
+        archive::file(tree, "mods/custom.map").unwrap(),
+        b"local map"
+    );
+    assert_eq!(
+        archive::file(tree, "assets/sample.txt").unwrap(),
+        b"Welcome to release 2.\n"
+    );
+    rollback();
+    assert_eq!(fs::read(&path).unwrap(), extended);
+    fixture(dir.join("edit/assets/sample.txt"), "local");
+    fs::remove_file(dir.join("edit/docs/index.md")).unwrap();
+
+    fixture(dir.join("edit/LICENSE"), "custom");
+    let edited = repack();
+    status("modified");
+    let track = dir.join("apps/.track-Book.gem");
+    let receipt = fs::read(&track).unwrap();
+    assert!(!linux("sync", &["repo", "--keep", "assets/sample.txt"]));
+    assert_eq!(fs::read(&path).unwrap(), edited);
+    assert_eq!(fs::read(track).unwrap(), receipt);
+    for choice in ["--keep", "--save"] {
+        assert!(linux(
+            "sync",
+            &[
+                "repo",
+                choice,
+                "assets/sample.txt",
+                "--take",
+                "docs/index.md"
+            ]
+        ));
+        let bytes = fs::read(&path).unwrap();
+        let tree = archive::open(&bytes).unwrap();
+        assert_eq!(archive::file(tree, "LICENSE").unwrap(), b"custom");
+        assert!(archive::file(tree, "docs/index.md").is_some());
+        assert_eq!(
+            archive::file(tree, "assets/sample.txt").unwrap() == b"local",
+            choice == "--keep"
+        );
+        rollback();
+        assert_eq!(fs::read(&path).unwrap(), edited);
+    }
+    assert_eq!(fs::read(dir.join("quartz-local-0")).unwrap(), b"local");
+    println!("PASS signed extensions, disjoint edits, conflict choices and exact rollback");
     fixture(&path, &first);
     assert!(linux("sync", &["repo"]));
     let second = fs::read(&path).unwrap();
@@ -847,6 +954,12 @@ pub(super) fn verify_packed() {
     assert!(call("sync", &["repo"]).is_err());
     assert!(!linux("sync", &["repo"]));
     call("attach", &["repo", "stable"]).unwrap();
+    root.write(app, &extended).unwrap();
+    call("sync", &["repo"]).unwrap();
+    assert_eq!(root.read(app).unwrap(), updated);
+    call("rollback", &[]).unwrap();
+    call("unpin", &[]).unwrap();
+    root.write(app, &first).unwrap();
     call("sync", &["repo"]).unwrap();
     assert_eq!(root.read(app).unwrap(), second);
     println!("PASS offline detach, native launch and byte-identical sync after reattachment");

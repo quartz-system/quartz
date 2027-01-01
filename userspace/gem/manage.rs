@@ -18,9 +18,12 @@ pub trait Files {
 
 pub fn bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(io::Error::other("file too large"));
+        return Err(io::Error::other(format!(
+            "file exceeds {limit} bytes ({} bytes)",
+            file.metadata()?.len()
+        )));
     }
     Ok(bytes)
 }
@@ -61,6 +64,9 @@ mod catalog;
 mod choice;
 #[path = "manage/portable.rs"]
 pub(crate) mod portable;
+#[path = "manage/sync.rs"]
+mod sync;
+pub use sync::RECEIPT;
 pub type Selector = fn(&[u8]) -> io::Result<u32>;
 pub fn select(mut input: &[u8]) -> io::Result<u32> {
     choice::choose(|buf| input.read(buf).ok())
@@ -165,7 +171,7 @@ pub fn run<F: Files>(
     } else {
         selection()?
     };
-    let bound = packed.as_ref().map(|data| digest::digest(data));
+    let bound = packed.as_ref().map(|data| sync::binding(data, &raw));
     let record = match &bound {
         Some(hash) => raw.strip_prefix(hash.as_bytes()).unwrap_or_default(),
         None => &raw[..],
@@ -198,6 +204,7 @@ pub fn run<F: Files>(
         require(b.version == active, "wrong installed version")?;
         Ok::<_, io::Error>(b)
     };
+    let mut receipt = None;
     let attached;
     let candidate;
     let repository;
@@ -216,6 +223,13 @@ pub fn run<F: Files>(
             return Ok(());
         }
         ("status", []) => {
+            if let Some(data) = &packed {
+                let status = policy
+                    .as_deref()
+                    .and_then(|p| sync::Local::read(data, p).ok())
+                    .map_or("unverified", |l| l.status());
+                println!("{status}");
+            }
             if portable && state.repository.is_none() {
                 println!("detached");
             }
@@ -274,6 +288,7 @@ pub fn run<F: Files>(
                 trust()?,
             )?;
             if portable {
+                receipt = Some(sync::receipt(&old));
                 attached = old.version;
                 state.active = &attached;
             }
@@ -284,24 +299,54 @@ pub fn run<F: Files>(
         ("sync", [root]) => {
             require(!state.pinned, "release is pinned")?;
             let (repo, channel, source) = state.repository.ok_or(invalid("detached"))?;
-            let old = current()?;
-            let (_, _, next) = catalog::lookup(
+            let local = if let Some(data) = &packed
+                && raw.starts_with(b"m")
+            {
+                Some(sync::Local::read(data, trust()?)?)
+            } else {
+                None
+            };
+            let exact;
+            let old = if let Some(l) = &local {
+                &l.release
+            } else {
+                exact = current()?;
+                &exact
+            };
+            let (flags, choices) = flags.split_at(
+                flags
+                    .chunks(2)
+                    .position(|p| matches!(p[0].as_str(), "--keep" | "--take" | "--save"))
+                    .map_or(flags.len(), |i| 2 * i),
+            );
+            require(
+                local.is_some() || choices.is_empty(),
+                "no inventory receipt",
+            )?;
+            let (_, _, mut next) = catalog::lookup(
                 select,
                 &transport::Repository::new(base, root, flags, fetch)?,
                 channel,
                 &format!("{}/{}", old.publisher, old.app),
-                Some(&old),
+                Some(old),
                 Some((repo, Some(source))),
                 trust()?,
             )?;
             if next.version == old.version {
-                return Ok(());
+                return require(choices.is_empty(), "already current");
             }
             require(next.serial > old.serial, "refusing downgrade")?;
             require(
-                old.imports == next.imports,
+                if local.is_some() {
+                    &raw[65..RECEIPT] == digest::digest(next.imports.as_bytes()).as_bytes()
+                } else {
+                    old.imports == next.imports
+                },
                 "changed imports need a manual update",
             )?;
+            if let Some(l) = local {
+                l.merge(&mut next, choices, base)?;
+            }
             candidate = next;
             state.active = &candidate.version;
             if state.previous == Some(state.active) {
@@ -376,13 +421,13 @@ pub fn run<F: Files>(
             } else {
                 portable::install(files, app, &bytes)?;
             }
-            digest::digest(&bytes)
+            sync::receipt(release)
         } else {
             require(
                 files.read(app)? == packed.unwrap(),
                 "gem changed during operation",
             )?;
-            bound.unwrap()
+            receipt.unwrap_or_else(|| bound.unwrap())
         };
         let record = format!("{hash}{}", encode(state));
         return files.write(&track, record.as_bytes()).map_err(|e| {

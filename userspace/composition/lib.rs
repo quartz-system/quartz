@@ -24,6 +24,12 @@ pub enum Error {
     Incompatible,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Datagram {
+    Peer(core::net::SocketAddr),
+    List,
+}
+
 #[derive(Clone, Copy)]
 enum Provider<'a> {
     Program(&'a [u8]),
@@ -32,6 +38,7 @@ enum Provider<'a> {
     Clock(u64),
     ProcessClock,
     Media(u16, usize),
+    Datagram(Datagram),
     Ethernet,
     Serial,
     File(cache::Reader<'a>),
@@ -264,7 +271,14 @@ impl<'a> Scope<'a> {
                         let (w, h) = size.split_once('x').ok_or(Error::Plan)?;
                         let w: u16 = w.parse().map_err(|_| Error::Plan)?;
                         let h: u16 = h.parse().map_err(|_| Error::Plan)?;
-                        if !(320..=1920).contains(&w) || w % 8 != 0 || !(200..=1080).contains(&h) {
+                        if !(320..=8192).contains(&w)
+                            || !(200..=8192).contains(&h)
+                            || ((!cfg!(target_os = "linux")
+                                || fields.clone().next() != Some("gpu"))
+                                && (!(320..=1920).contains(&w)
+                                    || w % 8 != 0
+                                    || !(200..=1080).contains(&h)))
+                        {
                             return Err(Error::Plan);
                         }
                         scope.mode = [w, h];
@@ -315,6 +329,31 @@ impl<'a> Scope<'a> {
                     return Err(Error::Incompatible);
                 }
                 Provider::Serial
+            } else if source == "udp-list" && cfg!(target_os = "linux") {
+                if entry.interface != libquartz::DATAGRAM {
+                    return Err(Error::Incompatible);
+                }
+                Provider::Datagram(Datagram::List)
+            } else if source == "udp" {
+                if entry.interface != libquartz::DATAGRAM {
+                    return Err(Error::Incompatible);
+                }
+                let peer: core::net::SocketAddr = fields
+                    .next()
+                    .ok_or(Error::Plan)?
+                    .parse()
+                    .map_err(|_| Error::Plan)?;
+                if peer.port() == 0
+                    || peer.ip().is_unspecified()
+                    || peer.ip().is_multicast()
+                    || match peer.ip() {
+                        core::net::IpAddr::V4(ip) => ip.is_broadcast(),
+                        core::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().is_some(),
+                    }
+                {
+                    return Err(Error::Plan);
+                }
+                Provider::Datagram(Datagram::Peer(peer))
             } else if source == "ethernet" {
                 if entry.interface != libquartz::ETHERNET {
                     return Err(Error::Incompatible);
@@ -387,6 +426,16 @@ impl<'a> Scope<'a> {
         Some(&mut self.providers[index])
     }
 
+    pub fn datagram(&mut self, h: u32) -> Option<Datagram> {
+        match self.provider(h, READ | WRITE)? {
+            Provider::Datagram(peer) => Some(*peer),
+            _ => None,
+        }
+    }
+
+    pub fn resize(&mut self, mode: [u16; 2]) {
+        self.mode = mode;
+    }
     pub fn mode(&self) -> [u16; 2] {
         self.mode
     }
@@ -644,7 +693,7 @@ impl<'a> Scope<'a> {
             LIST if root => (Provider::Directory(dir.listing()), READ),
             LIST => (Provider::Directory(dir.child(path).ok_or(MISSING)?), READ),
             _ => {
-                if !dir.editable || (self.edited && action != CREATE) {
+                if !dir.editable || (self.edited && !matches!(action, CREATE | libquartz::MKDIR)) {
                     return Err(DENIED);
                 }
                 let draft = self.draft.as_mut().ok_or(DENIED)?;
@@ -739,5 +788,36 @@ impl<'a> Scope<'a> {
                 stream.close(self.bindings[i].rights as u32);
             }
         }
+    }
+}
+
+#[test]
+fn scoped_udp() {
+    let bind =
+        |plan: &[u8]| Scope::bind("udp datagram 1 duplex optional", plan, &[], &[], None, None);
+    assert!(bind(b"").unwrap().datagram(1).is_none());
+    assert_eq!(
+        bind(b"udp udp 127.0.0.1:26000").unwrap().datagram(1),
+        Some(Datagram::Peer("127.0.0.1:26000".parse().unwrap()))
+    );
+    assert_eq!(
+        bind(b"udp udp [::1]:26000").unwrap().datagram(1),
+        Some(Datagram::Peer("[::1]:26000".parse().unwrap()))
+    );
+    for bad in [
+        "[::]:26000",
+        "[ff02::1]:26000",
+        "[::ffff:127.0.0.1]:26000",
+        "0.0.0.0:1",
+        "224.0.0.1:1",
+        "255.255.255.255:1",
+        "localhost:1",
+        "127.0.0.1:0",
+        "127.0.0.1:1 extra",
+    ] {
+        let mut line = [0u8; 64];
+        line[..8].copy_from_slice(b"udp udp ");
+        line[8..8 + bad.len()].copy_from_slice(bad.as_bytes());
+        assert!(bind(&line[..8 + bad.len()]).is_err());
     }
 }

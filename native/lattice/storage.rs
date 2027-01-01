@@ -75,6 +75,7 @@ pub unsafe fn session(parts: &[&[u8]], top: usize) -> Option<u8> {
             };
             let n = composition::scan::tree(range.len(), headers, &read)?;
             let assets = composition::cache::Assets {
+                imports: None,
                 headers: &headers[..n],
                 read: &read,
             };

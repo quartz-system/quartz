@@ -16,6 +16,9 @@ static jmp_buf recover;
 static void jump(int n) { longjmp(recover, n); }
 
 int main(void) {
+    char ports[32];
+    snprintf(ports, sizeof ports, "%hu %hd %hhu %hhd", 26000, -12, 257, 255);
+    assert(!strcmp(ports, "26000 -12 1 -1"));
     int a[]={5,3,3,9,0,2,-1};
     qsort(a,7,sizeof(int),compare);
     for (int i=1;i<7;i++) if(a[i-1]>a[i]) return 1;

@@ -253,6 +253,7 @@ extern "C" fn quartz_gl_close() {
     unsafe {
         if let Some(mut g) = (&mut *(&raw mut CURRENT)).take() {
             shader::close();
+            if g.direct { provider::drain(); }
             provider::close();
             g.restore_screen();
             g.delete_all();
@@ -285,6 +286,7 @@ extern "C" fn quartz_gl_present() -> i32 {
             return g.fail(INVALID);
         }
         if g.gpu {
+            if g.direct && !provider::drain() { return; }
             result = commands::present();
             return;
         }
@@ -608,6 +610,7 @@ extern "C" fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32,
 fn read_pixels([x, y, w, h]: [i32; 4], format: u32, ty: u32, dst: *mut u8, copy: bool) -> bool {
     let mut success = false;
     with(|g| {
+        if g.direct && !provider::drain() { return g.fail(INVALID); }
         g.read_target(|g| {
             if x < 0
                 || y < 0

@@ -47,6 +47,9 @@ pub fn parse(contract: &str) -> Result<Contract, Error> {
             (Some("input"), Some("1"), Some("duplex")) => (libquartz::INPUT, (READ | WRITE) as u8),
             (Some("display"), Some("1"), Some("write")) => (libquartz::DISPLAY, WRITE as u8),
             (Some("audio"), Some("1"), Some("write")) => (libquartz::AUDIO, WRITE as u8),
+            (Some("datagram"), Some("1"), Some("duplex")) => {
+                (libquartz::DATAGRAM, (READ | WRITE) as u8)
+            }
             (Some("input"), Some("1"), Some("read")) => (libquartz::INPUT, READ as u8),
             (Some("clock"), Some("1"), Some("read")) => (libquartz::CLOCK, READ as u8),
             (Some("ethernet"), Some("1"), Some("frames")) => {

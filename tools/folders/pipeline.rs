@@ -92,7 +92,7 @@ pub fn verify() {
     };
     install("Book.gem", "--cache");
     let state = temp.0.join("apps/.track-Book.gem");
-    assert!(fs::read(&state).unwrap()[64..].starts_with(b"1\n"));
+    assert!(fs::read(&state).unwrap()[super::packages::manage::RECEIPT..].starts_with(b"1\n"));
     fixture(channels, full);
     publish("4");
     let before = fs::read(store.join("current")).unwrap();
@@ -115,7 +115,7 @@ pub fn verify() {
     drop(tide);
     println!("PASS tide read 65 catalogs across promotion and depot connection limits");
     call(&["sync", "apps", "Book.gem", &url, "--cache", "cache"]);
-    assert!(fs::read(state).unwrap()[64..].starts_with(b"2\n"));
+    assert!(fs::read(state).unwrap()[super::packages::manage::RECEIPT..].starts_with(b"2\n"));
     drop(server);
     install("Copy.gem", "--offline");
     call(&["verify", "apps", "Copy.gem"]);

@@ -29,12 +29,12 @@ impl Capture {
 use super::document::Draft;
 
 /// The caller commits the new extent before updating the process break.
-pub fn growth(used: usize, pages: u32) -> Result<usize, i32> {
+pub fn growth(used: usize, pages: u32, limit: usize) -> Result<usize, i32> {
     if pages == 0 {
         return Err(libquartz::INVALID);
     }
     let end = used + pages as usize * libquartz::BLOCK;
-    if end > libquartz::HEAP_LIMIT {
+    if end > limit || end > i32::MAX as usize - libquartz::HEAP_BASE {
         Err(libquartz::FULL)
     } else {
         Ok(end)
@@ -334,6 +334,7 @@ pub fn session(
             return 20;
         };
         assets = super::cache::Assets {
+            imports: None,
             headers: &headers[..n],
             read: &fetch,
         };

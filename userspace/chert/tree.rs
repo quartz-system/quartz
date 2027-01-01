@@ -101,6 +101,11 @@ impl<'a> Directory<'a> {
     }
     pub fn open(&self, path: &str) -> Option<Provider<'a>> {
         if self.mounted {
+            if let Some(name) = path.strip_prefix("import/")
+                && let Some(imports) = self.io?.assets?.imports
+            {
+                return Some(Provider::Document(imports.get(name)?, 0, false));
+            }
             let range = super::scan::locate(self.tree, "", path, false, 0)?;
             return Some(Provider::Asset(
                 self.io?.assets?,
@@ -155,10 +160,12 @@ impl<'a> Directory<'a> {
         draft: &mut Draft<'a>,
     ) -> Result<(), i32> {
         let parent = split(path).0;
-        if !parent.is_empty() && self.child(parent).is_none() {
+        let current = draft.contents().unwrap_or(self.tree);
+        if !parent.is_empty() && !find(current, parent, self.io.is_some()).is_some_and(|e| e.folder)
+        {
             return Err(MISSING);
         }
-        let existing = find(self.tree, path, self.io.is_some());
+        let existing = find(current, path, self.io.is_some());
         match action {
             CREATE if existing.as_ref().is_some_and(|e| e.folder) => return Err(CONFLICT),
             MKDIR if existing.is_some() => return Err(CONFLICT),

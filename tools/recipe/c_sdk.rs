@@ -26,7 +26,7 @@ fn headers(dir: &Path, base: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Re
     Ok(())
 }
 
-pub(super) fn snapshot(sdk: &Path) -> Result<Vec<u8>> {
+pub(super) fn snapshot(sdk: &Path, jpeg: bool) -> Result<Vec<u8>> {
     let scratch = Temp::new()?;
     let mut files = BTreeMap::new();
     for name in ["userspace/c", "userspace/posix"] {
@@ -39,10 +39,20 @@ pub(super) fn snapshot(sdk: &Path) -> Result<Vec<u8>> {
         }
         Ok(())
     };
-    run(&mut crate::dynamic::runtime_build(
-        Path::new("."),
-        "target/recipe-crt",
-    ))?;
+    let target = if jpeg {
+        "target/recipe-jpeg"
+    } else {
+        "target/recipe-crt"
+    };
+    let mut runtime = crate::dynamic::runtime_build(Path::new("."), target);
+    if jpeg {
+        runtime.args(["--features", "zune-jpeg"]);
+        files.insert(
+            "jpeg-LICENSE.txt".into(),
+            local(sdk, "userspace/c/jpeg-LICENSE.txt", BUNDLE_LIMIT)?,
+        );
+    }
+    run(&mut runtime)?;
     let args = scratch.0.join("args.o");
     let crt = scratch.0.join("crt.o");
     run(crate::dynamic::cc(sdk)
@@ -52,8 +62,12 @@ pub(super) fn snapshot(sdk: &Path) -> Result<Vec<u8>> {
         .args(["-r", "-u", "start", "-o"])
         .arg(&crt)
         .arg(args)
-        .arg("target/recipe-crt/release/libquartz_crt.a"))?;
-    run(Command::new("objcopy").arg("-g").arg(&crt))?;
+        .arg(Path::new(target).join("release/libquartz_crt.a")))?;
+    let mut strip = Command::new("objcopy");
+    if jpeg {
+        strip.args(["-R", ".eh_frame", "-R", ".gcc_except_table*"]);
+    }
+    run(strip.arg("-g").arg(&crt))?;
     files.insert("crt.o".into(), fs::read(crt)?);
     files.insert(
         "libm-LICENSE.txt".into(),

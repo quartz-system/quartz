@@ -59,9 +59,9 @@ impl<'a> Draft<'a> {
         data.len() as i32
     }
 
-    // Continue a sealed file batch. Readers keep the original snapshot.
+    // Continue a sealed directory batch. Readers keep the original snapshot.
     pub fn replace_next(&mut self, path: &str) -> Result<(), i32> {
-        if !self.sealed || self.entry.is_none() {
+        if !self.sealed || !self.directory {
             return Err(libquartz::DENIED);
         }
         if let Some(file) = layout::find(&self.bytes[..self.len], path, self.indexed) {

@@ -96,3 +96,19 @@ pub extern "C" fn umask(mask: u32) -> u32 {
 #[path = "../graphics/gl.rs"]
 mod graphics;
 mod inflate;
+
+#[cfg(feature = "zune-jpeg")]
+mod jpeg;
+
+// The host-target alloc archive references unwinding even with panic=abort.
+// Freestanding guests cannot unwind across the C boundary.
+#[cfg(feature = "zune-jpeg")]
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() -> ! {
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+}
+#[cfg(feature = "zune-jpeg")]
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_Resume() -> ! {
+    rust_eh_personality()
+}

@@ -146,6 +146,11 @@ pub unsafe extern "C" fn q_print(
             if *fmt == b'l' && *fmt.add(1) == b'l' {
                 fmt = fmt.add(1)
             }
+            let mut narrow = 0;
+            while narrow < 2 && *fmt == b'h' {
+                narrow += 1;
+                fmt = fmt.add(1);
+            }
             let wide = matches!(*fmt, b'l' | b'z' | b'j' | b't');
             fmt = fmt.add(wide as usize);
             let c = *fmt;
@@ -170,6 +175,14 @@ pub unsafe extern "C" fn q_print(
             }
             fmt = fmt.add(1);
             let mut value = q_next(ap, if c == b'c' { b'd' } else { k } as i32);
+            value = match (narrow, k) {
+                (0, _) => value,
+                (1, b'd') => value as i16 as usize,
+                (1, b'u') => value as u16 as usize,
+                (2, b'd') => value as i8 as usize,
+                (2, b'u') => value as u8 as usize,
+                _ => return -1,
+            };
             let mut buf = super::decimal::Decimal {
                 bytes: [0; 384],
                 len: 0,

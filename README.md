@@ -1,6 +1,6 @@
 # quartz
 
-[Engineering constitution](CONSTITUTION.md) · [Contributing](CONTRIBUTING.md)
+[Engineering constitution](CONSTITUTION.md) · [Contributing](CONTRIBUTING.md) · [Design Manual](docs/reference/design.html)
 
 quartz is an operating system architecture. The quartz framework is an implementation of its application contract on another operating system.
 

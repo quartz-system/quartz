@@ -55,7 +55,15 @@ pub fn change<F: Files>(
         return install(files, app, &data);
     }
     let old = files.read(app)?;
-    let current = check(&old, policy)?;
+    let inspect = |data: &[u8]| {
+        if op == "rollback"
+            && let Some(p) = policy
+        {
+            return super::sync::Local::read(data, p).map(|l| Some(l.release));
+        }
+        check(data, policy)
+    };
+    let current = inspect(&old)?;
     if op == "verify" {
         let release = current.ok_or(invalid("verification requires --trust DIR"))?;
         println!(
@@ -76,7 +84,21 @@ pub fn change<F: Files>(
     } else {
         bounded(File::open(input)?, F::LIMIT)?
     };
-    let release = check(&next, policy)?;
+    let mut customized = false;
+    let release = match check(&next, policy) {
+        Err(_) if op == "rollback" && policy.is_some() => {
+            customized = true;
+            let tree = archive::open(&next).ok_or(invalid("invalid rollback"))?;
+            let main = archive::file(tree, "main").ok_or(invalid("missing main"))?;
+            validate(&linked(main, |key| {
+                archive::asset(tree, key)
+                    .map(Vec::from)
+                    .ok_or(invalid("missing module"))
+            })?)?;
+            inspect(&next)?
+        }
+        result => result?,
+    };
     if let (Some(a), Some(b)) = (&current, &release) {
         require(
             a.publisher == b.publisher && a.app == b.app,
@@ -95,16 +117,18 @@ pub fn change<F: Files>(
         Vec::new()
     };
     let binding = raw
-        .strip_prefix(digest(&old).as_bytes())
+        .strip_prefix(super::sync::binding(&old, &raw).as_bytes())
         .and_then(super::name::selection);
     replace(files, app, &old, &next, op == "update")?;
     if let (Some(mut state), Some(b)) = (binding, release) {
         state.active = &b.version;
         state.pinned |= op == "rollback";
-        files.write(
-            &track,
-            format!("{}{}", digest(&next), super::encode(state)).as_bytes(),
-        )?;
+        let hash = if customized {
+            super::sync::binding(&next, &raw)
+        } else {
+            super::sync::receipt(&b)
+        };
+        files.write(&track, format!("{hash}{}", super::encode(state)).as_bytes())?;
     }
     Ok(())
 }

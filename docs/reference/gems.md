@@ -399,9 +399,32 @@ Installing from a repository assembles one uncompressed gem from the verified in
 | Detach | Leave unchanged, even offline | Forget the repository |
 | Export | Copy checked bytes into a new file | Leave subscription and history behind |
 
-The hidden `.track-NAME.gem` record applies only to the matching file digest at that location. Repacking a local map changes that digest. Sync then treats the file as detached. A publisher signature covering the original files cannot authenticate a new map. Keep a separate copy for mods. Deleting or moving a gem can leave local history behind.
+### Updating a customized gem
 
-The active gem is published before the tracking record. An interruption between them leaves a runnable, detached gem. Reattach the checked release to resume updates. Keep one writer per installation. A sync refuses changes to declared imports, repository identity or repository kind.
+The shared repository manager stores the digest of the accepted signed inventory and the digest of the approved imports in `.track-NAME.gem` beside the installed file. The signed manifest inside the gem supplies the baseline. Keep both it and `manifest.sig` when editing. The receipt stays with the installation. Older receipts still require an exact file match until you attach the clean release again or sync to a newer release.
+
+Suppose you add `mods/arena.map` to a game. If both releases allow additions there, sync carries the map forward while updating the engine. The map remains local and receives no publisher endorsement. A nested archive such as a PK3 counts as a single file.
+
+| Change since the baseline | Result on upgrade |
+| --- | --- |
+| Publisher alone changed a file | Take the new file or deletion |
+| Owner alone edited or deleted a listed data file | Preserve the edit or deletion |
+| Both sides produced the same result | Accept it once |
+| Both changed a file differently, including edit versus deletion | Stop for a choice |
+| Local change to `main` or `assets/lib/`, or an addition outside the allowed location | Stop for review |
+
+A plain sync lists unresolved paths and leaves the installation unchanged. Repeat the command with one decision per conflict after any transport options. For example, keep your edited sample and take the new documentation.
+
+```text
+target/proof/runner gem status Applications Book.gem --trust sample-repo.trust
+target/proof/runner gem sync Applications Book.gem sample-repo --keep assets/sample.txt --take docs/index.md --trust sample-repo.trust
+```
+
+Use `--save PATH` to copy the local file into the command's working directory before taking the incoming version. Copies use `quartz-local-0`, `quartz-local-1` and so on in path order. Existing copies block replacement. A failed sync can leave saved copies. New empty directories and conflicting file/directory layouts require manual cleanup.
+
+With a trust policy, status distinguishes **verified** (matches the signed inventory), **extended** (only permitted additions), **modified** (other differences) and **unverified** (no authenticated inventory available). Exact verification, verified launches, export and initial attachment still require a clean release. Use ordinary file copy to share a customized gem.
+
+The active gem is published before the tracking record. An interruption between them can leave a detached gem. Keep one writer per installation. Sync refuses changes to declared imports, repository identity or repository kind. Rollback checks both file digests and pins the restored release. Profiles stay separate.
 
 Run `cargo run --offline -- repository` with the framework checkout to test a modded copy, offline detachment, reattachment, source builds and mirrors.
 
@@ -627,7 +650,7 @@ cargo run --offline -- fs manifest Portable.gem quartz document 3 3
 ssh-keygen -Y sign -n release@quartz-os.org -f /path/to/publisher-key Portable.gem/manifest
 ```
 
-This example assumes a new release without an existing manifest. Arguments after the folder are publisher, application ID, version label and increasing numeric serial. The first line in the manifest is `gem 1 quartz document 3 3`. Each remaining line contains a SHA-256 digest, one space and a relative UTF-8 path. Entries are sorted by path. The generator prints the digest of the completed manifest. Only listed files are installed. A complete bundle cannot be replaced with a bare executable. The earlier single-file demo still works separately.
+This example assumes a new release without an existing manifest. Arguments after the folder are publisher, application ID, version label and increasing numeric serial. The first line in the manifest is `gem 1 quartz document 3 3`. Pass `--mods` after the serial to include the signed second line `extend mods/`. This reserves one location for owner additions. Each inventory entry contains a SHA-256 digest, one space and a relative UTF-8 path. Entries are sorted by path. The generator prints the digest of the completed manifest. Only listed files are installed. A complete bundle cannot be replaced with a bare executable. The earlier single-file demo still works separately.
 
 The preview accepts up to 512 files, a 64 KiB manifest and 16 MiB of total content. The executable has a separate image limit. The default small test volume is much smaller, with 1.75 MiB of payload and 8 KiB of metadata shared by all releases. Leave room for the old copy. Installation checks file integrity. Rebuilding is a separate, explicit operation.
 

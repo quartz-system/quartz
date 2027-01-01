@@ -15,7 +15,7 @@ pub struct Bundle {
 }
 
 pub(super) fn executable(files: &BTreeMap<String, Vec<u8>>) -> io::Result<Vec<u8>> {
-    super::linked(&files["main"], |key| {
+    super::linked(files.get("main").ok_or(invalid("missing main"))?, |key| {
         files
             .get(&format!("assets/{key}"))
             .cloned()
@@ -87,14 +87,21 @@ fn collect(
 }
 
 pub fn manifest(args: &[String]) -> io::Result<()> {
-    let [path, publisher, app, version, serial] = args else {
-        return Err(invalid("manifest DIR PUBLISHER APP VERSION SERIAL"));
+    let [path, publisher, app, version, serial, options @ ..] = args else {
+        return Err(invalid(
+            "manifest DIR PUBLISHER APP VERSION SERIAL [--mods]",
+        ));
     };
     let root = Path::new(path);
     let mut files = BTreeMap::new();
     let mut remaining = LIMIT;
     collect(root, root, &mut files, &mut remaining)?;
     let mut text = format!("gem 1 {publisher} {app} {version} {serial}\n");
+    match options {
+        [] => (),
+        [flag] if flag == "--mods" => text.push_str("extend mods/\n"),
+        _ => return Err(invalid("expected --mods")),
+    }
     for (key, data) in &files {
         text.push_str(&format!("{} {key}\n", digest(data)));
     }
@@ -146,56 +153,12 @@ impl Bundle {
         remote: Option<(&super::transport::Repository, &str)>,
         mut read: impl FnMut(&str, Option<&str>, usize) -> io::Result<Vec<u8>>,
     ) -> io::Result<Self> {
-        require(
-            raw.len() <= MANIFEST && raw.ends_with(b"\n"),
-            "invalid manifest",
-        )?;
-        let mut lines = std::str::from_utf8(&raw)
-            .map_err(|_| invalid("manifest encoding"))?
-            .split_terminator('\n');
-        let fields: Vec<_> = lines.next().unwrap_or("").split(' ').collect();
-        let ["gem", "1", publisher, app, version, serial] = fields.as_slice() else {
-            return Err(invalid("invalid manifest header"));
-        };
-        require(
-            [publisher, app, version]
-                .into_iter()
-                .all(|id| name::release(id)),
-            "invalid release identity",
-        )?;
-        let serial = serial
-            .parse()
-            .map_err(|_| invalid("expected numeric serial"))?;
-        let mut files = BTreeMap::new();
-        if let Some(policy) = policy {
-            let signature = read("manifest.sig", None, 8192)?;
-            trust::verify(
-                policy,
-                trust::RELEASE,
-                &format!("publisher:{publisher}"),
-                &raw,
-                &signature,
-            )?;
-            files.insert("manifest.sig".to_owned(), signature);
-        }
+        let (mut result, inventory) =
+            Self::inventory(&raw, policy, || read("manifest.sig", None, 8192))?;
+        let mut files = std::mem::take(&mut result.files);
         let mut total = 0;
-        let mut last = "";
-        let mut executable = None;
-        let mut entries = Vec::new();
-        for line in lines {
-            let (hash, key) = line.split_once(' ').ok_or(invalid("bad inventory"))?;
-            require(
-                entries.len() < 512 && key > last && valid(key),
-                "invalid or unordered inventory",
-            )?;
-            last = key;
-            if source && key == "main" {
-                executable = Some(hash);
-                continue;
-            }
-            entries.push((key, hash));
-        }
-
+        let mut entries = inventory;
+        let executable = if source { entries.remove("main") } else { None };
         // Only verified remote inventories can start a second transfer. Local
         // reads may share one mutable volume and must stay in manifest order.
         let mut entries = entries.into_iter().peekable();
@@ -251,16 +214,76 @@ impl Bundle {
                 .any(|(key, bytes)| key.starts_with("source/") && !bytes.is_empty()),
             "missing source",
         )?;
-        let mut result = Self {
-            imports,
-            publisher: publisher.to_string(),
-            app: app.to_string(),
-            version: version.to_string(),
-            serial,
-            files,
-        };
-        result.files.insert("manifest".into(), raw);
+        result.imports = imports;
+        result.files = files;
         Ok(result)
+    }
+
+    // Authenticating the inventory alone says nothing about local file bytes.
+    pub(super) fn inventory<'a>(
+        raw: &'a [u8],
+        policy: Option<&Path>,
+        signature: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<(Self, BTreeMap<&'a str, &'a str>)> {
+        require(
+            raw.len() <= MANIFEST && raw.ends_with(b"\n"),
+            "invalid manifest",
+        )?;
+        let mut lines = std::str::from_utf8(raw)
+            .map_err(|_| invalid("manifest encoding"))?
+            .split_terminator('\n');
+        let fields: Vec<_> = lines.next().unwrap_or("").split(' ').collect();
+        let ["gem", "1", publisher, app, version, serial] = fields.as_slice() else {
+            return Err(invalid("invalid manifest header"));
+        };
+        require(
+            [publisher, app, version]
+                .into_iter()
+                .all(|id| name::release(id)),
+            "invalid release identity",
+        )?;
+        let serial = serial
+            .parse()
+            .map_err(|_| invalid("expected numeric serial"))?;
+        let mut files = BTreeMap::new();
+        if let Some(policy) = policy {
+            let signature = signature()?;
+            trust::verify(
+                policy,
+                trust::RELEASE,
+                &format!("publisher:{publisher}"),
+                raw,
+                &signature,
+            )?;
+            files.insert("manifest.sig".to_owned(), signature);
+        }
+        let mut entries = BTreeMap::new();
+        let mut lines = lines.peekable();
+        lines.next_if_eq(&"extend mods/");
+        for line in lines {
+            let (hash, key) = line.split_once(' ').ok_or(invalid("bad inventory"))?;
+            require(
+                entries.len() < 512
+                    && valid(key)
+                    && entries.last_key_value().is_none_or(|(&last, _)| key > last)
+                    && hash.len() == 64
+                    && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid or unordered inventory",
+            )?;
+            entries.insert(key, hash);
+        }
+        files.insert("manifest".into(), raw.to_vec());
+        Ok((
+            Self {
+                publisher: publisher.to_string(),
+                app: app.to_string(),
+                version: version.to_string(),
+                serial,
+                imports: String::new(),
+                files,
+            },
+            entries,
+        ))
     }
 
     pub fn stage(&self, store: &impl Files, dir: &str) -> io::Result<()> {

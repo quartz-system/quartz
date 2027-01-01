@@ -2,7 +2,7 @@
 // Revision 1. Display returns zero on success. Poll and audio return
 // one on delivery, zero if empty/busy. All three return -1 on error.
 struct quartz_event {
-    unsigned char kind, key, down, buttons; // 1 key, 2 mouse, 3 close, 4 focus lost
+    unsigned char kind, key, down, buttons; // 1 key, 2 mouse, 3 close, 4 focus lost, 5 resized (dx, dy = width, height)
     short dx, dy;
 };
 int quartz_present(const unsigned pixels[200][320]); // XRGB8888

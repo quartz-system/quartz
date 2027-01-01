@@ -1,4 +1,4 @@
-// Process-private UDP. No ambient route to the host or other applications.
+// Private loopback plus an optional, explicitly bound UDP peer.
 // Cooperative scheduling only switches at explicit waits.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::{
@@ -103,6 +103,7 @@ struct Packet {
 struct Socket {
     address: Address,
     peer: Option<Address>,
+    remote: Option<(u32, Address, bool)>,
     nonblock: bool,
     head: *mut Packet,
     tail: *mut Packet,
@@ -137,6 +138,7 @@ unsafe extern "C" fn socket(family: i32, kind: i32, protocol: i32) -> i32 {
             ..Address::default()
         },
         peer: None,
+        remote: None,
         nonblock: false,
         head: null_mut(),
         tail: null_mut(),
@@ -156,10 +158,17 @@ unsafe fn pop(s: *mut Socket) {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn close(fd: i32) -> i32 {
-    if super::file::occupied(fd) { return super::file::close_file(fd); }
+    if super::file::occupied(fd) {
+        return super::file::close_file(fd);
+    }
     let s = lookup(fd);
     if s.is_null() {
         return fail(BAD);
+    }
+    if let Some((h, _, _)) = (*s).remote
+        && !(3..1024).any(|i| !TABLE[i].is_null() && TABLE[i] != s && (*TABLE[i]).remote.is_some())
+    {
+        ((*super::ENV).seal_fn)(h);
     }
     TABLE[fd as usize] = null_mut();
     while !(*s).head.is_null() {
@@ -248,11 +257,84 @@ unsafe extern "C" fn setsockopt(fd: i32, level: i32, opt: i32, p: *const i32, le
         _ => fail(92),
     }
 }
-unsafe fn route(s: *mut Socket, a: Address) -> i32 {
+fn grant(a: Address) -> Option<(u32, bool)> {
+    use libquartz::{DATAGRAM, MATCH_PEER, READ, WRITE};
+
+    let (_, b) = super::io::binding(b"udp", DATAGRAM, READ | WRITE)?;
+    let mut key = [0; 18];
+    let n = a.ip().len();
+    key[..n].copy_from_slice(a.ip());
+    key[n..n + 2].copy_from_slice(&a.port.to_ne_bytes());
+    let env = unsafe { &*super::ENV };
+    match env.resolve(b.handle, MATCH_PEER, &key[..n + 2]) {
+        0 => Some((b.handle, false)),
+        1 => Some((b.handle, true)),
+        _ => None,
+    }
+}
+
+// Read at most one packet ahead so select never consumes an application datagram.
+unsafe fn poll_peer(s: *mut Socket) -> i32 {
+    if !(*s).head.is_null() {
+        return 1;
+    }
+    let Some((h, mut from, list)) = (*s).remote else {
+        return 0;
+    };
+    let mut packet = [0; libquartz::BLOCK];
+    let n = (*super::ENV).read(h, &mut packet);
+    if n == libquartz::WOULD_BLOCK {
+        return 0;
+    }
+    if n < 0 {
+        return fail(5);
+    }
+    let mut dest = s;
+    let mut start = 0;
+    if list {
+        if n < 6 {
+            return fail(5);
+        }
+        // Zero IPv4 is reserved as an escape for an IPv6 peer.
+        from = Address::default();
+        if packet[..4] == [0; 4] {
+            if n < 22 {
+                return fail(5);
+            }
+            from.family = 10;
+            from.bytes[4..20].copy_from_slice(&packet[4..20]);
+            start = 20;
+        } else {
+            from.family = 2;
+            from.bytes[..4].copy_from_slice(&packet[..4]);
+            start = 4;
+        }
+        from.port = u16::from_ne_bytes([packet[start], packet[start + 1]]);
+        start += 2;
+        if from.family != (*s).address.family {
+            let Some(other) = remote_socket(from.family) else {
+                return 0;
+            };
+            dest = other;
+        }
+    }
+    if enqueue(dest, from, packet.as_ptr().add(start), n as usize - start) < 0 {
+        return -1;
+    }
+    1
+}
+
+unsafe fn remote_socket(family: u16) -> Option<*mut Socket> {
+    (3..1024)
+        .map(|i| TABLE[i])
+        .find(|&s| !s.is_null() && (*s).address.family == family && (*s).remote.is_some())
+}
+
+unsafe fn route(s: *mut Socket, a: Address, allowed: bool) -> i32 {
     if a.family != (*s).address.family {
         return fail(FAMILY);
     }
-    if !a.local() {
+    if !a.local() && !allowed {
         return fail(UNREACH);
     }
     if a.port == 0 {
@@ -273,7 +355,7 @@ unsafe extern "C" fn connect(fd: i32, p: *const u8, len: u32) -> i32 {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
-    if route(s, a) < 0 {
+    if route(s, a, grant(a).is_some()) < 0 {
         return -1;
     }
     (*s).peer = Some(a);
@@ -307,15 +389,56 @@ unsafe extern "C" fn sendto(
         Ok(a) => a,
         Err(e) => return fail(e) as isize,
     };
-    if route(s, a) < 0 {
+    let remote = grant(a);
+    if route(s, a, remote.is_some()) < 0 {
         return -1;
+    }
+    if let Some((h, list)) = remote {
+        let header = if a.family == 2 { 6 } else { 22 };
+        if n > libquartz::BLOCK - if list { header } else { 0 } {
+            return fail(90) as isize;
+        }
+        if (*s).remote.is_none() {
+            if remote_socket(a.family).is_some() {
+                return fail(98) as isize;
+            }
+            (*s).remote = Some((h, a, list));
+        }
+        let sent = if list {
+            let mut packet = [0; libquartz::BLOCK];
+            packet[header - 2 - a.ip().len()..header - 2].copy_from_slice(a.ip());
+            packet[header - 2..header].copy_from_slice(&a.port.to_ne_bytes());
+            if n > 0 {
+                copy(data, packet.as_mut_ptr().add(header), n);
+            }
+            let result = (*super::ENV).write(h, &packet[..header + n]);
+            if result < 0 {
+                result
+            } else {
+                result - header as i32
+            }
+        } else {
+            ((*super::ENV).write_fn)(h, data, n)
+        };
+        return match sent {
+            libquartz::WOULD_BLOCK => fail(AGAIN) as isize,
+            ..0 => fail(5) as isize,
+            _ => sent as isize,
+        };
     }
     let Some(d) = destination(a) else {
         return n as isize;
     };
     let mut from = (*s).address;
     from.loopback();
-    if (*d).peer.is_some_and(|peer| peer.port != from.port) {
+    enqueue(d, from, data, n)
+}
+
+unsafe fn enqueue(d: *mut Socket, from: Address, data: *const u8, n: usize) -> isize {
+    if (*d)
+        .peer
+        .is_some_and(|peer| peer.port != from.port || peer.ip() != from.ip())
+    {
         return n as isize;
     }
     let size = size_of::<Packet>() + n;
@@ -359,6 +482,9 @@ unsafe extern "C" fn recvfrom(
         let s = lookup(fd);
         if s.is_null() {
             return fail(BAD) as isize;
+        }
+        if poll_peer(s) < 0 {
+            return -1;
         }
         let pkt = (*s).head;
         if !pkt.is_null() {
@@ -428,6 +554,9 @@ unsafe extern "C" fn select(
                 let s = lookup(fd);
                 if s.is_null() {
                     return fail(BAD);
+                }
+                if i == 0 && poll_peer(s) < 0 {
+                    return -1;
                 }
                 if i == 1 || (i == 0 && !(*s).head.is_null()) {
                     ready[i][word] |= bit;

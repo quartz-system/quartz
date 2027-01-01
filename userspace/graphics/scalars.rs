@@ -168,3 +168,8 @@ fn pixel_bytes(w: u32, h: u32, d: u32, format: u32, ty: u32, align: u32) -> Opti
     };
     (n <= 64 << 20).then_some(n)
 }
+
+// Void commands only. Exclude glFinish and glFlush.
+fn batchable(op: u32) -> bool {
+    matches!(op, 30 | 64..=105 | 108..=159 | 200..=237 | 245..=248 | 251..=259)
+}

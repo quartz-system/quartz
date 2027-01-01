@@ -9,6 +9,7 @@ path = "start.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+zune-jpeg = { version = "=0.5.19", default-features = false, optional = true }
 libquartz = { path = "../../contracts/libquartz" }
 libm = "=0.2.16"
 miniz_oxide = { version = "=0.8.9", default-features = false }

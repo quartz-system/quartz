@@ -20,6 +20,10 @@ extern "C" fn quartz_gl_provider() -> i32 {
         }
         if ((*ENV).write_fn)(h, b"QGL".as_ptr(), 3) == 3 {
             g.direct = true;
+            // Probe a zero-byte upload. Older providers reject it inside batches.
+            let mut probe = [0u8; 16];
+            probe[0] = 30;
+            BATCHING = exchange(238, 0, 0, &probe) == 0;
             0
         } else {
             -1
@@ -27,7 +31,44 @@ extern "C" fn quartz_gl_provider() -> i32 {
     }
 }
 
+// One current context. Copy arguments before returning to the application.
+static mut BATCHING: bool = false;
+static mut USED: usize = 0;
+static mut BATCH: [u8; 4080] = [0; 4080];
+
+pub(super) fn drain() -> bool {
+    unsafe {
+        let n = USED;
+        USED = 0;
+        n == 0 || exchange(238, 0, 0, &(&*(&raw const BATCH))[..n]) == 0
+    }
+}
+
 fn call(op: u32, a: u32, b: u32, data: &[u8]) -> u32 {
+    // Queries, buffer writebacks, glFinish and glFlush are ordering barriers.
+    let queued = batchable(op);
+    let size = 16 + data.len().next_multiple_of(4);
+    if queued && size <= 4080 && unsafe { BATCHING } {
+        unsafe {
+            if USED + size > 4080 && !drain() {
+                return !0;
+            }
+            let dst = &mut (&mut *(&raw mut BATCH))[USED..USED + size];
+            for (slot, v) in dst.chunks_exact_mut(4).zip([op, a, b, data.len() as u32]) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
+            dst[16..16 + data.len()].copy_from_slice(data);
+            USED += size;
+        }
+        return 0;
+    }
+    if !drain() {
+        return !0;
+    }
+    exchange(op, a, b, data)
+}
+
+fn exchange(op: u32, a: u32, b: u32, data: &[u8]) -> u32 {
     let Some(h) = screen() else { return !0 };
     let mut msg = [0u8; 4096];
     let len = data.len();

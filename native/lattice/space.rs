@@ -123,7 +123,7 @@ unsafe fn map(space: &mut Space, start: usize, end: usize, flags: u64, extra: us
 }
 
 pub unsafe fn grow(root: usize, used: &mut usize, pages: u32) -> i32 {
-    let end = match composition::growth(*used, pages) {
+    let end = match composition::growth(*used, pages, HEAP_LIMIT) {
         Ok(n) => n,
         Err(e) => return e,
     };

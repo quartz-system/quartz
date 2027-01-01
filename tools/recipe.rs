@@ -27,6 +27,7 @@ struct Recipe<'a> {
     builder: &'a str,
     revision: Option<&'a str>,
     watch: Option<(&'a str, &'a str)>,
+    jpeg: bool,
     port: Option<&'a str>,
     inputs: BTreeMap<String, Option<(&'a str, &'a str)>>,
 }
@@ -47,11 +48,13 @@ fn parse(text: &str) -> Result<Recipe<'_>> {
     let mut builder = None;
     let mut revision = None;
     let mut watch = None;
+    let mut jpeg = false;
     let mut port = None;
     let mut inputs = BTreeMap::new();
     while !r.at(")") {
         r.expect("(")?;
         match r.symbol()? {
+            "codec" if !jpeg && r.symbol()? == "jpeg" => jpeg = true,
             "version" if version.is_none() => {
                 let v = r.string()?;
                 if !release(v) {
@@ -162,6 +165,9 @@ fn parse(text: &str) -> Result<Recipe<'_>> {
             ));
         }
     };
+    if jpeg && build::native_manifest(builder).is_none() {
+        return Err(Error::other("JPEG requires a C SDK builder"));
+    }
     Ok(Recipe {
         name,
         version: version.ok_or(Error::other("missing version"))?,
@@ -170,6 +176,7 @@ fn parse(text: &str) -> Result<Recipe<'_>> {
         revision,
         watch,
         port,
+        jpeg,
         inputs,
     })
 }
@@ -333,7 +340,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let bytes = if root.join("sdk.chert").try_exists()? {
             local(root, "sdk.chert", BUNDLE_LIMIT)?
         } else {
-            c_sdk::snapshot(sdk)?
+            c_sdk::snapshot(sdk, recipe.jpeg)?
         };
         files.insert("source/sdk.chert".into(), bytes);
     } else {
@@ -444,6 +451,7 @@ mod tests {
                 revision: None,
                 watch: None,
                 port: None,
+                jpeg: false,
                 inputs: BTreeMap::from([("demo.rs".into(), None), ("demo.imports".into(), None)])
             }
         );
@@ -472,6 +480,16 @@ mod tests {
                 "{replacement}"
             );
         }
+    }
+
+    #[test]
+    fn optional_codec() {
+        let recipe = r#"(recipe "demo" (version "1") (archive) (codec jpeg) (build make))"#;
+        assert!(parse(recipe).unwrap().jpeg);
+        for bad in ["jpeg) (codec jpeg", "unknown"] {
+            assert!(parse(&recipe.replace("jpeg", bad)).is_err());
+        }
+        assert!(parse(&EXAMPLE.replace("(build rust)", "(build rust) (codec jpeg)")).is_err());
     }
 
     #[test]
